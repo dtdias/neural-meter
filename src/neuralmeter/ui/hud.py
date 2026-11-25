@@ -58,7 +58,12 @@ class HudWindow(QWidget):
         self._clock = clock or (lambda: datetime.now(UTC))
         self._drag_offset: QPoint | None = None
         self._manage_callback: Callable[[], None] | None = None
-        self._source_has_data = {"claude": False, "codex": False, "antigravity": False}
+        self._source_has_data = {
+            "claude": False,
+            "codex": False,
+            "antigravity": False,
+            "antigravity_cli": False,
+        }
         self._selection_active = False
         self._quota_visibility = {
             "claude_cli_5h": True,
@@ -76,6 +81,7 @@ class HudWindow(QWidget):
             "claude": {"status": "not_connected"},
             "codex": {"status": "not_connected"},
             "antigravity": {"status": "not_connected"},
+            "antigravity_cli": {"status": "unknown"},
         }
         self._codex_payload = self._payloads["codex"]
         self._codex_observed_at = None
@@ -112,6 +118,8 @@ class HudWindow(QWidget):
         self.cli_compact = self._status_label("Claude Code: desconectado", 8)
         self.codex_compact = self._status_label("Codex CLI: desconectado", 8)
         self.antigravity_compact = self._status_label("Antigravity IDE: desconectado", 8)
+        self.antigravity_cli_status = self._status_label("Antigravity CLI: não verificado")
+        self.antigravity_cli_compact = self._status_label("Antigravity CLI: não verificado", 8)
 
         self.expanded_page = QWidget()
         expanded = QVBoxLayout(self.expanded_page)
@@ -122,6 +130,7 @@ class HudWindow(QWidget):
         expanded.addWidget(self.cli_status)
         expanded.addWidget(self.codex_status)
         expanded.addWidget(self.antigravity_status)
+        expanded.addWidget(self.antigravity_cli_status)
         self.empty_quota_label = QLabel("Nenhuma quota selecionada")
         self.empty_quota_label.setStyleSheet("color:#d0d0d0;font-size:9pt;")
         self.empty_quota_action = QPushButton("Escolher quotas")
@@ -140,6 +149,7 @@ class HudWindow(QWidget):
         compact_layout.addWidget(self.cli_compact)
         compact_layout.addWidget(self.codex_compact)
         compact_layout.addWidget(self.antigravity_compact)
+        compact_layout.addWidget(self.antigravity_cli_compact)
         self.empty_quota_compact_label = QLabel("Nenhuma quota selecionada")
         self.empty_quota_compact_label.setStyleSheet("color:#d0d0d0;font-size:8pt;")
         self.empty_quota_compact_action = QPushButton("Mostrar quotas CLI")
@@ -188,7 +198,7 @@ class HudWindow(QWidget):
         self._source_has_data[source] = status in {"available", "connected", "ok"}
         count = sum(self._source_has_data.values())
         self.status_label.setText(
-            f"{count} de 3 fontes responderam" if count else "Nenhuma fonte consultada"
+            f"{count} de 4 fontes responderam" if count else "Nenhuma fonte consultada"
         )
 
     def set_cli_status(self, data: dict) -> None:
@@ -346,6 +356,24 @@ class HudWindow(QWidget):
         self.antigravity_compact.setToolTip("\n".join(parts))
         self._apply_mode()
 
+    def set_antigravity_cli_status(self, data: dict) -> None:
+        self._payloads["antigravity_cli"] = dict(data)
+        status = str(data.get("status", "unknown"))
+        self._update_source_summary("antigravity_cli", status)
+        labels = {
+            "unknown": "não verificado",
+            "cli_not_installed": "CLI não encontrado",
+            "quota_unsupported": "CLI detectado; consulta de quotas ainda não suportada",
+            "discovery_unavailable": "descoberta indisponível; tente novamente",
+        }
+        version = data.get("version")
+        version_text = f" (versão {version})" if isinstance(version, str) else ""
+        text = f"Antigravity CLI: {labels.get(status, 'estado desconhecido')}{version_text}"
+        self.antigravity_cli_status.setText(text)
+        self.antigravity_cli_compact.setText(text)
+        self.antigravity_cli_compact.setToolTip(text)
+        self._apply_mode()
+
     def _render_statuses(self) -> None:
         self.cli_status.show()
         self.codex_status.show()
@@ -353,6 +381,8 @@ class HudWindow(QWidget):
         self.cli_compact.show()
         self.codex_compact.show()
         self.antigravity_compact.show()
+        self.antigravity_cli_status.show()
+        self.antigravity_cli_compact.show()
 
     def set_quota_visibility(self, selection: dict[str, bool], *, resize: bool = True) -> None:
         self._quota_visibility = parse_quota_visibility(selection)
@@ -362,6 +392,7 @@ class HudWindow(QWidget):
         self.set_cli_status(self._payloads["claude"])
         self.set_codex_status(self._payloads["codex"])
         self.set_antigravity_status(self._payloads["antigravity"])
+        self.set_antigravity_cli_status(self._payloads["antigravity_cli"])
         self._apply_mode()
 
     def _render_quota_selection(self) -> None:
@@ -378,6 +409,8 @@ class HudWindow(QWidget):
             self.set_codex_status(payload)
         elif kind == "antigravity":
             self.set_antigravity_status(payload)
+        elif kind == "antigravity_cli":
+            self.set_antigravity_cli_status(payload)
 
     def tick(self) -> None:
         now = self._clock()
@@ -388,6 +421,7 @@ class HudWindow(QWidget):
                     "claude": self.set_cli_status,
                     "codex": self.set_codex_status,
                     "antigravity": self.set_antigravity_status,
+                    "antigravity_cli": self.set_antigravity_cli_status,
                 }[source]
                 status({"status": "unknown"})
                 continue

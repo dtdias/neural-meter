@@ -1,6 +1,6 @@
 # NeuralMeter
 
-HUD local para acompanhar quotas de **Claude Code**, **Codex CLI** e **Antigravity IDE** no Windows. NeuralMeter não conecta sites, não monitora navegador e não envia prompts ou inicia inferência.
+HUD local para acompanhar quotas de **Claude Code**, **Codex CLI** e **Antigravity CLI** no Windows. Conector Antigravity IDE permanece experimental e separado. NeuralMeter não conecta sites, não monitora navegador e não envia prompts ou inicia inferência.
 
 ## Conexões
 
@@ -9,7 +9,9 @@ HUD local para acompanhar quotas de **Claude Code**, **Codex CLI** e **Antigravi
 3. Revise os estados separados de instalação, autenticação, consentimento e quota. Clique **Conectar** ou **Conectar fontes detectadas**; coleta é opt-in e pode parar com **Desconectar**. **Atualizar quotas autorizadas** antecipa próxima consulta somente das fontes autorizadas.
 4. Use **Quotas exibidas…** para escolher janelas/buckets. Seleção visual não ativa coleta.
 
-Discovery verifica instalações locais em background. Consultas usam somente métodos read-only documentados/allowlisted: Claude Code OAuth de sessão já existente, Codex app-server gerido pelo CLI e serviço loopback identificado do Antigravity IDE. Sem login, refresh, setup de statusLine, varredura de portas, inferência ou alteração de processos de terceiros. Antigravity é experimental; quota indisponível ou desconhecida não vira `0%`. Gemini CLI e ChatGPT Web não são fontes suportadas.
+Discovery verifica instalações locais em background. Consultas usam somente métodos read-only documentados/allowlisted: Claude Code OAuth de sessão já existente, Codex app-server gerido pelo CLI e serviço loopback identificado do Antigravity IDE. Antigravity CLI standalone é detectado separadamente; versão não prova auth/quota e consulta de quota ainda não é suportada. `/usage` é interativo/atualiza backend; statusLine requer configuração explícita e recebe JSON sensível, então NeuralMeter não usa nenhum dos dois. Sem login, refresh, setup de statusLine, varredura de portas, inferência ou alteração de processos de terceiros. Quota indisponível/desconhecida não vira `0%`. Gemini CLI e ChatGPT Web não são fontes suportadas.
+
+Falha de descoberta em uma fonte não apaga instalações válidas de outras; falha aparece como indisponível, não como ausência. Diálogo reutilizado inicia nova geração em close→show e ignora callbacks anteriores. Probe `agy --version` lê stdout nonblocking até 1025 bytes, sem thread leitora, com deadline; encerra somente processo filho próprio em timeout/saída excedente.
 
 Estados de instalação, consentimento e disponibilidade de quotas são distintos. A UI não declara quota confirmada só por detectar executável. Claude pode exigir assinatura OAuth compatível; auth de API key/terceiro pode não expor quotas. Codex e Antigravity também podem informar sessão/serviço ausente ou shape incompatível. Snapshots de quota ficam em memória; credenciais, identidade bruta e percentuais não são persistidos.
 
@@ -49,7 +51,8 @@ O teste de desempenho usa fonte Qt sintética; não consulta quotas reais. Teste
 
 - Claude Code: quota OAuth depende de autenticação/sessão local compatível; estado de autenticação não equivale a quota confirmada.
 - Codex CLI: quotas retornadas pelo app-server oficial; não representa ChatGPT Web.
-- Antigravity IDE: conector experimental de serviço local; API, disponibilidade e quotas reais não garantidas.
+- Antigravity CLI: descoberta e versão somente; quota não suportada nesta integração.
+- Antigravity IDE: conector experimental de serviço local separado; API, disponibilidade e quotas reais não garantidas.
 - Limites/reset omitidos, vencidos ou incompatíveis aparecem desconhecidos; não inferir `0%`.
 - Meta de latência da suíte perf cobre apenas sinal sintético collector→Qt, não resposta real do provider.
 

@@ -315,6 +315,9 @@ def run_app(argv: list[str] | None = None) -> int:
         toggle_source,
         hud,
         on_refresh=refresh_collectors,
+        on_discovered=lambda source, data: (
+            hud.set_antigravity_cli_status(data) if source == "antigravity_cli" else None
+        ),
     )
     hud.set_connections_callback(connections_dialog.show)
     hud.set_cli_status({"status": "unknown" if cli_enabled else "not_connected"})

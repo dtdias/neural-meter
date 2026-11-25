@@ -46,6 +46,23 @@ def test_codex_cli_quota_uses_visible_codex_source(qapp):
     assert not hasattr(hud, "rows")
 
 
+def test_antigravity_cli_detection_shows_unsupported_without_quota(qapp):
+    hud = HudWindow()
+    hud.on_update("antigravity_cli", {"status": "quota_unsupported", "version": "1.5.9"})
+    assert "Antigravity CLI" in hud.antigravity_cli_status.text()
+    assert "consulta de quotas ainda não suportada" in hud.antigravity_cli_status.text()
+    assert "1.5.9" in hud.antigravity_cli_status.text()
+    assert "%" not in hud.antigravity_cli_status.text()
+    assert hud._payloads["antigravity"]["status"] == "not_connected"
+
+
+def test_antigravity_cli_discovery_failure_is_not_reported_as_absent(qapp):
+    hud = HudWindow()
+    hud.on_update("antigravity_cli", {"status": "discovery_unavailable"})
+    assert "descoberta indisponível; tente novamente" in hud.antigravity_cli_status.text()
+    assert "%" not in hud.antigravity_cli_status.text()
+
+
 def test_hidden_quota_selection_keeps_source_connection_state_visible(qapp):
     hud = HudWindow()
     hud.set_quota_visibility({key: False for key in hud._quota_visibility})
