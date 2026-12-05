@@ -5,24 +5,31 @@ from __future__ import annotations
 import hmac
 import json
 import math
+import re
 import secrets
 import threading
 import time
 import webbrowser
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from neuralmeter.config import get_data_dir
-from neuralmeter.ui.settings import load_settings, save_settings
+from neuralmeter.ui.settings import load_settings
 
-SOURCES = ("claude", "codex", "antigravity_cli")
+_DATETIME_TYPE = datetime
+CLI_SOURCES = ("claude", "codex", "antigravity_cli")
+HISTORY_SOURCES = ("claude_history", "codex_history")
+SOURCES = (*CLI_SOURCES, *HISTORY_SOURCES, "antigravity")
 CONSENT_KEYS = {
     "claude": "claude_cli_enabled",
     "codex": "codex_cli_enabled",
     "antigravity_cli": "antigravity_cli_usage_enabled",
+    "claude_history": "claude_cli_usage_enabled",
+    "codex_history": "codex_cli_usage_enabled",
+    "antigravity": "antigravity_enabled",
 }
 _KNOWN_MODELS = {"Modelo não identificado"}
 _STATUS_LABELS = {
@@ -43,6 +50,10 @@ _STATUS_LABELS = {
     "unknown": "Desconhecido",
     "authenticated": "Sessão autenticada",
     "not_checked": "Não verificada",
+    "ide_not_found": "IDE não detectado",
+    "server_not_found": "Serviço local não detectado",
+    "quota_unsupported": "Quota ainda não suportada",
+    "discovery_unavailable": "Descoberta indisponível",
 }
 _ALLOWED_STATUSES = frozenset(_STATUS_LABELS) | {
     "authenticated",
@@ -56,7 +67,16 @@ SOURCE_POLL_INTERVAL_SECONDS = 60.0
 RATE_LIMIT_FALLBACK_SECONDS = 60.0
 RATE_LIMIT_MAX_SECONDS = 3600.0
 _SOURCE_DATA_FIELDS = frozenset(
-    {"quotas", "models", "periods", "totals", "coverage_partial", "observed_at"}
+    {
+        "quotas",
+        "buckets",
+        "models",
+        "periods",
+        "totals",
+        "coverage_partial",
+        "observed_at",
+        "identity_known",
+    }
 )
 _SOURCE_METADATA_FIELDS = frozenset(
     {"status", "status_label", "consent", "installed", "auth_status"}
@@ -111,7 +131,7 @@ def _status_code(status: object) -> str:
 
 
 def _iso(value: object) -> str | None:
-    return value.isoformat() if isinstance(value, datetime) and value.tzinfo else None
+    return value.isoformat() if isinstance(value, _DATETIME_TYPE) and value.tzinfo else None
 
 
 def _finite_percent(value: object) -> int | float | None:
@@ -122,17 +142,59 @@ def _finite_percent(value: object) -> int | float | None:
     return value
 
 
+def _valid_quota_reset(reset_at: object, now: datetime) -> tuple[datetime | None, bool]:
+    if isinstance(reset_at, str):
+        try:
+            reset_at = _DATETIME_TYPE.fromisoformat(reset_at.replace("Z", "+00:00"))
+        except ValueError:
+            return None, False
+    if not isinstance(reset_at, _DATETIME_TYPE) or not isinstance(now, _DATETIME_TYPE):
+        return None, False
+    try:
+        if reset_at.utcoffset() is None or now.utcoffset() is None:
+            return None, False
+        reset = reset_at.astimezone(UTC)
+        current = now.astimezone(UTC)
+        if reset <= current:
+            return None, True
+        if reset > current + timedelta(days=366):
+            return None, False
+    except (AttributeError, OverflowError, TypeError, ValueError):
+        return None, False
+    return reset, False
+
+
 def _quota_window(percent: object, reset_at: object, now: datetime) -> dict:
-    reset = reset_at if isinstance(reset_at, datetime) and reset_at.tzinfo else None
-    if reset is not None:
-        reset = reset.astimezone(UTC)
-    valid_percent = _finite_percent(percent)
-    expired = reset is not None and reset <= now
+    reset, expired = _valid_quota_reset(reset_at, now)
     return {
-        "percent": None if expired else valid_percent,
+        "percent": _finite_percent(percent) if reset is not None else None,
         "reset_at": _iso(reset),
         "expired": expired,
     }
+
+
+def _sanitize_quota_metrics(source: dict, now: datetime) -> bool:
+    invalidated = False
+    for collection, percent_field in (
+        ("quotas", "percent"),
+        ("buckets", "used_percent"),
+    ):
+        items = source.get(collection, [])
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            reset, expired = _valid_quota_reset(item.get("reset_at"), now)
+            if reset is not None:
+                continue
+            if item.get(percent_field) is not None or item.get("reset_at") is not None:
+                item[percent_field] = None
+                item["reset_at"] = None
+                if collection == "quotas":
+                    item["expired"] = expired
+                invalidated = True
+    return invalidated
 
 
 def _count(value: object) -> int | None:
@@ -163,11 +225,13 @@ def _empty_usage() -> dict:
 def _empty_source_payload() -> dict:
     return {
         "quotas": [],
+        "buckets": [],
         "models": [],
         "periods": {},
         "totals": dict.fromkeys(_SOURCE_TOTAL_FIELDS),
         "coverage_partial": False,
         "observed_at": None,
+        "identity_known": False,
     }
 
 
@@ -181,6 +245,8 @@ def _clear_source_payload(source: dict) -> None:
         if source.get("installed") is None or isinstance(source.get("installed"), bool)
         else None,
         "auth_status": "unknown",
+        "discovery_status": source.get("discovery_status", "unknown"),
+        "version": source.get("version") if isinstance(source.get("version"), str) else None,
     }
     source.clear()
     source.update(metadata)
@@ -208,12 +274,16 @@ def _new_snapshot() -> dict:
                 "consent": False,
                 "installed": None,
                 "auth_status": "unknown",
+                "discovery_status": "unknown",
+                "version": None,
                 "observed_at": None,
                 "quotas": [],
+                "buckets": [],
                 "models": [],
                 "periods": {},
                 "totals": dict.fromkeys(_SOURCE_TOTAL_FIELDS),
                 "coverage_partial": False,
+                "identity_known": False,
             }
             for source in SOURCES
         }
@@ -268,6 +338,47 @@ def _codex_dto(value) -> dict:
     }
 
 
+def _antigravity_dto(value) -> dict:
+    status = _status_code(getattr(value, "status", None))
+    buckets = []
+    quotas = []
+    now = datetime.now(UTC)
+    for item in getattr(value, "buckets", ())[:256]:
+        bucket_id = re.sub(r"[^a-z0-9_-]", "", str(item.bucket_id).casefold())[:48]
+        window = re.sub(r"[^a-z0-9_-]", "", str(item.window).casefold())[:24]
+        quota = _quota_window(item.used_percent, item.reset_at, now)
+        buckets.append(
+            {
+                "bucket_id": bucket_id or "unknown",
+                "model": _safe_model(item.model),
+                "window": window or "unknown",
+                "used_percent": quota["percent"],
+                "reset_at": quota["reset_at"],
+            }
+        )
+        quotas.append(
+            {
+                "label": f"{buckets[-1]['model']} · {buckets[-1]['window']}",
+                "percent": quota["percent"],
+                "reset_at": quota["reset_at"],
+                "expired": quota["expired"],
+            }
+        )
+    observed_at = _iso(getattr(value, "observed_at", None))
+    return {
+        "status": status,
+        "status_label": _status_label(status),
+        "consent": True,
+        "installed": status != "ide_not_found",
+        "auth_status": _status_label(status),
+        "observed_at": observed_at,
+        "quotas": quotas,
+        "buckets": buckets,
+        "coverage_partial": bool(getattr(value, "coverage_partial", False)),
+        "identity_known": getattr(value, "identity", None) is not None,
+    }
+
+
 @dataclass(frozen=True)
 class _SourceRead:
     value: object
@@ -275,6 +386,7 @@ class _SourceRead:
     local_identity_after: str | None = None
     account_identity: str | None = None
     identity_epoch: int = 0
+    snapshot_epoch: int | None = None
 
 
 def _private_fingerprint(value: object) -> str | None:
@@ -361,6 +473,24 @@ def _agy_dto(value: dict) -> dict:
     return result
 
 
+def _history_dto(value: dict) -> dict:
+    result = _agy_dto(value)
+    totals = value.get("totals")
+    if isinstance(totals, dict):
+        for field in ("input_tokens", "output_tokens"):
+            if field in totals:
+                result["totals"][field] = _count(totals[field])
+    observed = value.get("observed_at")
+    if isinstance(observed, str) and len(observed) <= 64:
+        try:
+            parsed = datetime.fromisoformat(observed.replace("Z", "+00:00"))
+        except ValueError:
+            parsed = None
+        if parsed is not None and parsed.tzinfo is not None and parsed <= datetime.now(UTC):
+            result["observed_at"] = parsed.astimezone(UTC).isoformat()
+    return result
+
+
 class _OwnedSource:
     """One generation-fenced worker per source; never more than one active reader."""
 
@@ -373,6 +503,7 @@ class _OwnedSource:
         identity_reader=None,
         observe_identity=None,
         monotonic=None,
+        snapshot_epoch_reader=None,
     ):
         self.source = source
         self.reader = reader
@@ -381,6 +512,7 @@ class _OwnedSource:
         self.observe_identity = observe_identity
         self.interval = interval
         self.monotonic = monotonic or time.monotonic
+        self.snapshot_epoch_reader = snapshot_epoch_reader
         self.condition = threading.Condition()
         self.enabled = False
         self.generation = 0
@@ -463,7 +595,10 @@ class _OwnedSource:
             identity_before: str | None = None
             identity_after: str | None = None
             identity_epoch = 0
+            snapshot_epoch = None
             try:
+                if self.snapshot_epoch_reader is not None:
+                    snapshot_epoch = self.snapshot_epoch_reader()
                 if self.identity_reader is not None:
                     identity_before = _private_fingerprint(self.identity_reader())
                     identity_epoch = self.observe_identity(self.source, identity_before, generation)
@@ -487,6 +622,10 @@ class _OwnedSource:
                     dto = _claude_dto(result)
                 elif self.source == "codex":
                     dto = _codex_dto(result)
+                elif self.source == "antigravity":
+                    dto = _antigravity_dto(result)
+                elif self.source in HISTORY_SOURCES:
+                    dto = _history_dto(result)
                 else:
                     dto = _agy_dto(result)
                 with self.condition:
@@ -522,6 +661,7 @@ class _OwnedSource:
                             identity_after,
                             _private_fingerprint(getattr(result, "identity", None)),
                             identity_epoch,
+                            snapshot_epoch,
                         ),
                         generation,
                     )
@@ -539,6 +679,7 @@ class _OwnedSource:
                         _SourceRead(
                             {"status": "request_failed", "status_label": "Falha de consulta"},
                             identity_epoch=identity_epoch,
+                            snapshot_epoch=snapshot_epoch,
                         ),
                         generation,
                     )
@@ -563,6 +704,7 @@ class _SourceService:
         self.settings = load_settings(data_dir / "settings.json")
         self.snapshot = _new_snapshot()
         self.generations = {source: 0 for source in SOURCES}
+        self.snapshot_epochs = {source: 0 for source in SOURCES}
         self.snapshot_observed_mono: dict[str, float | None] = {source: None for source in SOURCES}
         self.identity_epochs = {source: 0 for source in SOURCES}
         self.identity_baselines: dict[str, str | None] = {source: None for source in SOURCES}
@@ -583,6 +725,7 @@ class _SourceService:
                 identity_reader=self.identity_readers.get(source),
                 observe_identity=self._observe_identity,
                 monotonic=self.monotonic,
+                snapshot_epoch_reader=lambda name=source: self._read_snapshot_epoch(name),
             )
             self.workers[source] = worker
         try:
@@ -610,8 +753,10 @@ class _SourceService:
 
     @staticmethod
     def _readers() -> dict[str, object]:
+        from neuralmeter.antigravity import read_antigravity_quota
         from neuralmeter.antigravity_usage import read_antigravity_usage
         from neuralmeter.claude_cli import read_usage
+        from neuralmeter.cli_history import read_claude_history, read_codex_history
         from neuralmeter.codex_cli import read_codex_quota
 
         def claude(_cancel):
@@ -626,14 +771,90 @@ class _SourceService:
                 cancel_event=cancel,
             )
 
-        return {"claude": claude, "codex": codex, "antigravity_cli": agy}
+        def antigravity(cancel):
+            return read_antigravity_quota(cancel_event=cancel)
+
+        def claude_history(cancel):
+            return read_claude_history(consent_granted=True, cancel_event=cancel)
+
+        def codex_history(cancel):
+            return read_codex_history(consent_granted=True, cancel_event=cancel)
+
+        return {
+            "claude": claude,
+            "codex": codex,
+            "antigravity_cli": agy,
+            "claude_history": claude_history,
+            "codex_history": codex_history,
+            "antigravity": antigravity,
+        }
 
     @staticmethod
     def _identity_readers() -> dict[str, object]:
+        from neuralmeter.antigravity import antigravity_endpoint_identity
         from neuralmeter.claude_cli import credential_identity
         from neuralmeter.codex_cli import codex_auth_metadata_identity
 
-        return {"claude": credential_identity, "codex": codex_auth_metadata_identity}
+        return {
+            "claude": credential_identity,
+            "codex": codex_auth_metadata_identity,
+            "antigravity": antigravity_endpoint_identity,
+        }
+
+    def update_settings(self, updates: dict) -> dict:
+        if not isinstance(updates, dict):
+            raise ValueError("invalid settings update")
+        with self.settings_lock:
+            if self.closed:
+                raise RuntimeError("service closed")
+            from neuralmeter.ui.settings import update_settings
+
+            self.settings = update_settings(updates, self.data_dir / "settings.json")
+            return dict(self.settings)
+
+    def set_discovery_state(self, source: str, status: str, version: str | None = None) -> None:
+        if source != "antigravity_cli" or status not in {
+            "unknown",
+            "cli_not_installed",
+            "quota_unsupported",
+            "discovery_unavailable",
+        }:
+            raise ValueError("invalid discovery state")
+        safe_version = (
+            version
+            if isinstance(version, str)
+            and len(version) <= 64
+            and re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?", version)
+            else None
+        )
+        with self.snapshot_lock:
+            if self.closed:
+                raise RuntimeError("service closed")
+            current = self.snapshot["sources"][source]
+            current["discovery_status"] = status
+            current["version"] = safe_version
+            current["installed"] = (
+                status == "quota_unsupported"
+                if status in {"cli_not_installed", "quota_unsupported"}
+                else None
+            )
+
+    def _read_snapshot_epoch(self, source: str) -> int:
+        with self.snapshot_lock:
+            return self.snapshot_epochs[source]
+
+    def _clear_expired_source(self, source: str) -> None:
+        current = self.snapshot["sources"][source]
+        _clear_source_payload(current)
+        current.update(
+            {
+                "status": "unknown",
+                "status_label": _status_label("unknown"),
+                "auth_status": "unknown",
+            }
+        )
+        self.snapshot_observed_mono[source] = None
+        self.snapshot_epochs[source] += 1
 
     def _observe_identity(self, source: str, identity: str | None, generation: int) -> int | None:
         worker = self.workers[source]
@@ -695,6 +916,10 @@ class _SourceService:
                 self.closed
                 or self.generations[source] != generation
                 or read.identity_epoch != self.identity_epochs[source]
+                or (
+                    read.snapshot_epoch is not None
+                    and read.snapshot_epoch != self.snapshot_epochs[source]
+                )
             ):
                 return
             if read.account_identity is not None:
@@ -718,8 +943,12 @@ class _SourceService:
                     "auth_status": "unknown",
                 }
                 self.snapshot_observed_mono[source] = None
+            if _sanitize_quota_metrics(dto, datetime.now(UTC)):
+                self.snapshot_epochs[source] += 1
             data_status = dto.get("status") in (
-                {"available", "partial"} if source == "antigravity_cli" else {"available"}
+                {"available", "partial"}
+                if source == "antigravity_cli" or source in HISTORY_SOURCES
+                else {"available"}
             )
             observed_text = dto.get("observed_at")
             if source != "antigravity_cli":
@@ -757,8 +986,11 @@ class _SourceService:
             if currently_enabled == enabled and runtime_enabled == enabled:
                 return
             if persist and currently_enabled != enabled:
-                self.settings[CONSENT_KEYS[source]] = enabled
-                save_settings(self.settings, self.data_dir / "settings.json")
+                from neuralmeter.ui.settings import update_settings
+
+                self.settings = update_settings(
+                    {CONSENT_KEYS[source]: enabled}, self.data_dir / "settings.json"
+                )
             worker_generation = worker.current_generation()
             changing_runtime = runtime_enabled != enabled
             generation = worker_generation + 1 if changing_runtime else worker_generation
@@ -802,38 +1034,23 @@ class _SourceService:
         return self.workers[source].refresh()
 
     def get_snapshot(self) -> dict:
-        with self.snapshot_lock:
-            now = self.monotonic()
-            wall_now = datetime.now(UTC)
-            for source in SOURCES:
-                observed = self.snapshot_observed_mono[source]
-                if observed is not None and now - observed > SOURCE_SNAPSHOT_TTL_SECONDS:
-                    current = self.snapshot["sources"][source]
-                    _clear_source_payload(current)
-                    current.update(
-                        {
-                            "status": "unknown",
-                            "status_label": _status_label("unknown"),
-                            "auth_status": "unknown",
-                        }
-                    )
-                    self.snapshot_observed_mono[source] = None
-                else:
-                    current = self.snapshot["sources"][source]
-                    for quota in current.get("quotas", []):
-                        reset_raw = quota.get("reset_at")
-                        try:
-                            reset = datetime.fromisoformat(reset_raw.replace("Z", "+00:00"))
-                        except (AttributeError, ValueError):
-                            reset = None
-                        if reset is not None and reset.tzinfo and reset.astimezone(UTC) <= wall_now:
-                            quota.update({"percent": None, "expired": True})
-            result = json.loads(json.dumps(self.snapshot, ensure_ascii=False))
         with self.settings_lock:
+            with self.snapshot_lock:
+                now = self.monotonic()
+                wall_now = datetime.now(UTC)
+                for source in SOURCES:
+                    observed = self.snapshot_observed_mono[source]
+                    if observed is not None and now - observed > SOURCE_SNAPSHOT_TTL_SECONDS:
+                        self._clear_expired_source(source)
+                        continue
+                    current = self.snapshot["sources"][source]
+                    if _sanitize_quota_metrics(current, wall_now):
+                        self.snapshot_epochs[source] += 1
+                result = json.loads(json.dumps(self.snapshot, ensure_ascii=False))
             for source in SOURCES:
                 consent = self.settings.get(CONSENT_KEYS[source]) is True
                 result["sources"][source]["consent"] = consent
-        return result
+            return result
 
     def close(self) -> None:
         with self.settings_lock:
@@ -847,6 +1064,9 @@ class _SourceService:
             worker.thread.join()
         if self.identity_thread is not None and self.identity_thread.ident is not None:
             self.identity_thread.join()
+
+
+LocalSourceService = _SourceService
 
 
 class _Server(ThreadingHTTPServer):
@@ -1055,15 +1275,25 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 class LocalDashboard:
-    """Owns server, three source workers, session nonce, and only opened browser URL."""
+    """Owns loopback server; owns shared source service only when created internally."""
 
-    def __init__(self, port: int = 8766, data_dir: Path | None = None):
-        self.data_dir = data_dir or get_data_dir()
-        self.service = _SourceService(self.data_dir)
+    def __init__(
+        self,
+        port: int = 8766,
+        data_dir: Path | None = None,
+        service: _SourceService | None = None,
+        owns_service: bool | None = None,
+    ):
+        self.data_dir = data_dir or (service.data_dir if service is not None else get_data_dir())
+        self.service = service or _SourceService(self.data_dir)
+        self._owns_service = service is None if owns_service is None else bool(owns_service)
+        self._close_lock = threading.Lock()
+        self._closed = False
         try:
             self.server = _Server(port, self.service)
         except OSError:
-            self.service.close()
+            if self._owns_service:
+                self.service.close()
             raise
         self.thread = threading.Thread(
             target=self.server.serve_forever, name="neuralmeter-web", daemon=False
@@ -1082,8 +1312,13 @@ class LocalDashboard:
         self.server.shutdown_requested.wait()
 
     def close(self) -> None:
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
         if self.thread.is_alive():
             self.server.shutdown()
-            self.thread.join(timeout=5)
+            self.thread.join()
         self.server.server_close()
-        self.service.close()
+        if self._owns_service:
+            self.service.close()

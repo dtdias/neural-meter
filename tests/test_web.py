@@ -13,7 +13,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 
-from neuralmeter.web import LocalDashboard, _OwnedSource
+from neuralmeter.web import SOURCES, LocalDashboard, _OwnedSource
 
 
 @pytest.fixture
@@ -24,6 +24,26 @@ def dashboard(tmp_path: Path):
         yield instance
     finally:
         instance.close()
+
+
+def _install_synthetic_readers(monkeypatch, web, overrides):
+    def fallback(_cancel):
+        return None
+
+    monkeypatch.setattr(
+        web._SourceService,
+        "_readers",
+        staticmethod(lambda: {source: overrides.get(source, fallback) for source in web.SOURCES}),
+    )
+    monkeypatch.setattr(web._SourceService, "_identity_readers", staticmethod(lambda: {}))
+
+
+def _wait_for_worker_idle(worker):
+    deadline = time.monotonic() + 2
+    with worker.condition:
+        while worker.read_inflight and time.monotonic() < deadline:
+            worker.condition.wait(timeout=deadline - time.monotonic())
+        assert worker.read_inflight is False
 
 
 def test_dashboard_binds_loopback_and_serves_local_assets(dashboard):
@@ -45,11 +65,105 @@ def test_dashboard_binds_loopback_and_serves_local_assets(dashboard):
 def test_snapshot_unknown_without_user_data_or_consent(dashboard):
     with urlopen(dashboard.url + "api/snapshot") as response:
         data = json.loads(response.read())
-    assert set(data["sources"]) == {"claude", "codex", "antigravity_cli"}
+    assert set(data["sources"]) == set(SOURCES)
     assert all(
         item["status"] == "unknown" and not item["consent"] and item["quotas"] == []
         for item in data["sources"].values()
     )
+
+
+def test_consent_api_rejects_invalid_settings_without_runtime_change(dashboard):
+    settings_path = dashboard.service.data_dir / "settings.json"
+    original = b'{"foreign_setting":'
+    settings_path.write_bytes(original)
+    with urlopen(dashboard.url + "api/bootstrap") as response:
+        bootstrap = json.loads(response.read())
+        cookie = response.headers["Set-Cookie"].split(";", 1)[0]
+    request = Request(
+        dashboard.url + "api/consent",
+        data=json.dumps({"source": "claude", "enabled": True}).encode(),
+        headers={
+            "Content-Type": "application/json",
+            "Cookie": cookie,
+            "Origin": dashboard.url.rstrip("/"),
+            "Sec-Fetch-Site": "same-origin",
+            "X-NeuralMeter-CSRF": bootstrap["csrf"],
+        },
+        method="POST",
+    )
+
+    with pytest.raises(HTTPError) as error:
+        urlopen(request)
+
+    assert error.value.code == 500
+    assert error.value.read() == b"operation failed"
+    assert settings_path.read_bytes() == original
+    assert dashboard.service.settings.get("claude_cli_enabled") is not True
+    assert dashboard.service.workers["claude"].enabled is False
+    assert dashboard.service.workers["claude"].current_generation() == 0
+    assert dashboard.service.get_snapshot()["sources"]["claude"]["consent"] is False
+
+
+def test_consent_api_returns_controlled_error_for_invalid_hud_position_without_side_effects(
+    dashboard,
+):
+    settings_path = dashboard.service.data_dir / "settings.json"
+    original = b'{"hud_pos":"not-a-coordinate-pair"}'
+    settings_path.write_bytes(original)
+    reader_counts = dict.fromkeys(dashboard.service.workers, 0)
+    identity_counts = dict.fromkeys(dashboard.service.workers, 0)
+    for source, worker in dashboard.service.workers.items():
+        reader = worker.reader
+        identity_reader = worker.identity_reader
+
+        def counted_reader(cancel, *, source=source, reader=reader):
+            reader_counts[source] += 1
+            return reader(cancel)
+
+        worker.reader = counted_reader
+        if identity_reader is not None:
+
+            def counted_identity(*, source=source, identity_reader=identity_reader):
+                identity_counts[source] += 1
+                return identity_reader()
+
+            worker.identity_reader = counted_identity
+
+    before_settings = dict(dashboard.service.settings)
+    before_snapshot = dashboard.service.get_snapshot()
+    before_generations = {
+        source: worker.current_generation() for source, worker in dashboard.service.workers.items()
+    }
+    with urlopen(dashboard.url + "api/bootstrap") as response:
+        bootstrap = json.loads(response.read())
+        cookie = response.headers["Set-Cookie"].split(";", 1)[0]
+    request = Request(
+        dashboard.url + "api/consent",
+        data=json.dumps({"source": "claude", "enabled": True}).encode(),
+        headers={
+            "Content-Type": "application/json",
+            "Cookie": cookie,
+            "Origin": dashboard.url.rstrip("/"),
+            "Sec-Fetch-Site": "same-origin",
+            "X-NeuralMeter-CSRF": bootstrap["csrf"],
+        },
+        method="POST",
+    )
+
+    with pytest.raises(HTTPError) as error:
+        urlopen(request, timeout=3)
+
+    assert error.value.code == 500
+    assert error.value.read() == b"operation failed"
+    assert settings_path.read_bytes() == original
+    assert dashboard.service.settings == before_settings
+    assert dashboard.service.get_snapshot() == before_snapshot
+    assert reader_counts == dict.fromkeys(reader_counts, 0)
+    assert identity_counts == dict.fromkeys(identity_counts, 0)
+    assert {
+        source: worker.current_generation() for source, worker in dashboard.service.workers.items()
+    } == before_generations
+    assert all(not worker.enabled for worker in dashboard.service.workers.values())
 
 
 def test_host_header_rejects_rebinding(dashboard):
@@ -341,7 +455,8 @@ def test_startup_restores_only_literal_persisted_opt_ins_without_rewriting_setti
 ):
     import neuralmeter.web as web
 
-    source_flags = dict(zip(web.SOURCES, consents, strict=True))
+    source_flags = dict.fromkeys(web.SOURCES, False)
+    source_flags.update(dict(zip(web.CLI_SOURCES, consents, strict=True)))
     settings = {web.CONSENT_KEYS[source]: source_flags[source] for source in web.SOURCES}
     settings.update({"theme": "aurora", "unrelated_preference": {"keep": True}})
     settings_path = tmp_path / "settings.json"
@@ -465,6 +580,9 @@ def test_startup_invalid_persisted_consent_never_enables_reader(
                 "claude": lambda _cancel: reads.append("claude"),
                 "codex": lambda _cancel: None,
                 "antigravity_cli": lambda _cancel: None,
+                "claude_history": lambda _cancel: None,
+                "codex_history": lambda _cancel: None,
+                "antigravity": lambda _cancel: None,
             }
         ),
     )
@@ -551,6 +669,9 @@ def test_refresh_spam_from_parallel_http_clients_coalesces_and_reconsent_keeps_f
                 "claude": reader,
                 "codex": lambda _cancel: None,
                 "antigravity_cli": lambda _cancel: {},
+                "claude_history": lambda _cancel: None,
+                "codex_history": lambda _cancel: None,
+                "antigravity": lambda _cancel: None,
             }
         ),
     )
@@ -665,6 +786,9 @@ def test_stale_429_retry_after_survives_identity_and_generation_fences(
                 "claude": reader,
                 "codex": lambda _cancel: None,
                 "antigravity_cli": lambda _cancel: {},
+                "claude_history": lambda _cancel: None,
+                "codex_history": lambda _cancel: None,
+                "antigravity": lambda _cancel: None,
             }
         ),
     )
@@ -764,6 +888,9 @@ def test_local_identity_change_fences_inflight_result_and_shutdown_joins(tmp_pat
                 "claude": reader,
                 "codex": lambda _cancel: None,
                 "antigravity_cli": lambda _cancel: {},
+                "claude_history": lambda _cancel: None,
+                "codex_history": lambda _cancel: None,
+                "antigravity": lambda _cancel: None,
             }
         ),
     )
@@ -851,6 +978,9 @@ def test_unavailable_identity_baseline_does_not_restart_reader(tmp_path, monkeyp
                 "claude": reader,
                 "codex": lambda _cancel: None,
                 "antigravity_cli": lambda _cancel: {},
+                "claude_history": lambda _cancel: None,
+                "codex_history": lambda _cancel: None,
+                "antigravity": lambda _cancel: None,
             }
         ),
     )
@@ -878,7 +1008,10 @@ def test_unavailable_identity_baseline_does_not_restart_reader(tmp_path, monkeyp
         dashboard.close()
 
 
-@pytest.mark.parametrize("source_name", ["claude", "codex", "antigravity_cli"])
+@pytest.mark.parametrize(
+    "source_name",
+    ["claude", "codex", "antigravity_cli", "claude_history", "codex_history"],
+)
 def test_snapshot_ttl_clears_all_payload_fields_from_public_api(dashboard, source_name):
     import neuralmeter.web as web
 
@@ -941,6 +1074,284 @@ def test_snapshot_ttl_clears_all_payload_fields_from_public_api(dashboard, sourc
     assert "future_data_field" not in result
 
 
+def _history_payload(now: datetime, sentinel: int) -> dict:
+    return {
+        "status": "available",
+        "models": [
+            {
+                "model": "gpt-6.1-sol",
+                "input_tokens": sentinel,
+                "output_tokens": sentinel,
+                "cache_read_tokens": None,
+                "cache_write_tokens": None,
+            }
+        ],
+        "periods": {
+            name: {"models": [{"model": "gpt-6.1-sol", "output_tokens": sentinel}]}
+            for name in ("today", "last_7_days", "history")
+        },
+        "totals": {
+            "input_tokens": sentinel,
+            "output_tokens": sentinel,
+            "calculated_input_tokens": 0,
+            "calculated_output_tokens": 0,
+        },
+        "coverage_partial": False,
+        "observed_at": now.isoformat(),
+    }
+
+
+@pytest.mark.parametrize("source_name", ["claude_history", "codex_history"])
+def test_history_reader_failure_clears_existing_snapshot_and_joins(
+    tmp_path, monkeypatch, source_name
+):
+    import neuralmeter.web as web
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def fail_reader(_cancel):
+        entered.set()
+        assert release.wait(timeout=1)
+        raise RuntimeError("synthetic history failure")
+
+    _install_synthetic_readers(monkeypatch, web, {source_name: fail_reader})
+    service = web._SourceService(tmp_path)
+    sentinel = 9876543210123
+    try:
+        service.set_consent(source_name, True, persist=False)
+        worker = service.workers[source_name]
+        assert entered.wait(timeout=1)
+        service.snapshot["sources"][source_name].update(
+            web._history_dto(_history_payload(datetime.now(UTC), sentinel))
+        )
+        release.set()
+        with worker.condition:
+            assert worker.condition.wait_for(lambda: not worker.read_inflight, timeout=1)
+
+        snapshot = service.get_snapshot()["sources"][source_name]
+        serialized = json.dumps(snapshot)
+        assert snapshot["status"] == "request_failed"
+        assert snapshot["models"] == []
+        assert snapshot["periods"] == {}
+        assert snapshot["totals"] == dict.fromkeys(web._SOURCE_TOTAL_FIELDS)
+        assert str(sentinel) not in serialized
+    finally:
+        release.set()
+        service.close()
+    assert all(not worker.thread.is_alive() for worker in service.workers.values())
+    assert not service.identity_thread.is_alive()
+
+
+@pytest.mark.parametrize("source_name", ["claude_history", "codex_history"])
+def test_history_disconnect_fences_late_callback_and_joins(tmp_path, monkeypatch, source_name):
+    import neuralmeter.web as web
+
+    entered = threading.Event()
+    release = threading.Event()
+    sentinel = 1234567890123
+
+    def delayed_reader(_cancel):
+        entered.set()
+        assert release.wait(timeout=1)
+        return _history_payload(datetime.now(UTC), sentinel)
+
+    _install_synthetic_readers(monkeypatch, web, {source_name: delayed_reader})
+    service = web._SourceService(tmp_path)
+    try:
+        service.set_consent(source_name, True, persist=False)
+        worker = service.workers[source_name]
+        assert entered.wait(timeout=1)
+        service.snapshot["sources"][source_name].update(
+            web._history_dto(_history_payload(datetime.now(UTC), sentinel))
+        )
+        service.set_consent(source_name, False, persist=False)
+        release.set()
+        with worker.condition:
+            assert worker.condition.wait_for(lambda: not worker.read_inflight, timeout=1)
+
+        snapshot = service.get_snapshot()["sources"][source_name]
+        assert snapshot["status"] == "not_connected"
+        assert snapshot["consent"] is False
+        assert snapshot["models"] == []
+        assert snapshot["periods"] == {}
+        assert snapshot["totals"] == dict.fromkeys(web._SOURCE_TOTAL_FIELDS)
+        assert str(sentinel) not in json.dumps(snapshot)
+    finally:
+        release.set()
+        service.close()
+    assert all(not worker.thread.is_alive() for worker in service.workers.values())
+    assert not service.identity_thread.is_alive()
+
+
+@pytest.mark.parametrize("source_name", ["claude_history", "codex_history"])
+def test_history_ttl_fences_late_callback_and_joins(tmp_path, monkeypatch, source_name):
+    import neuralmeter.web as web
+
+    clock = [1000.0]
+    entered = threading.Event()
+    release = threading.Event()
+    sentinel = 445566778899
+
+    def delayed_reader(_cancel):
+        entered.set()
+        assert release.wait(timeout=1)
+        return _history_payload(datetime.now(UTC), sentinel)
+
+    _install_synthetic_readers(monkeypatch, web, {source_name: delayed_reader})
+    service = web._SourceService(tmp_path, monotonic=lambda: clock[0])
+    try:
+        service.set_consent(source_name, True, persist=False)
+        worker = service.workers[source_name]
+        assert entered.wait(timeout=1)
+        source = service.snapshot["sources"][source_name]
+        source.update(web._history_dto(_history_payload(datetime.now(UTC), sentinel)))
+        service.snapshot_observed_mono[source_name] = clock[0] - web.SOURCE_SNAPSHOT_TTL_SECONDS + 5
+        assert (
+            service.get_snapshot()["sources"][source_name]["models"][0]["input_tokens"] == sentinel
+        )
+
+        clock[0] += 6
+        expired = service.get_snapshot()["sources"][source_name]
+        assert expired["status"] == "unknown"
+        assert expired["models"] == []
+        assert expired["periods"] == {}
+        assert expired["totals"] == dict.fromkeys(web._SOURCE_TOTAL_FIELDS)
+        release.set()
+        with worker.condition:
+            assert worker.condition.wait_for(lambda: not worker.read_inflight, timeout=1)
+
+        after_callback = service.get_snapshot()["sources"][source_name]
+        assert after_callback["status"] == "unknown"
+        assert after_callback["models"] == []
+        assert str(sentinel) not in json.dumps(after_callback)
+    finally:
+        release.set()
+        service.close()
+    assert all(not worker.thread.is_alive() for worker in service.workers.values())
+    assert not service.identity_thread.is_alive()
+
+
+def test_codex_conflicting_session_stays_unknown_through_api_and_hud(tmp_path, monkeypatch, qapp):
+    import neuralmeter.web as web
+    from neuralmeter.cli_history import UNKNOWN_MODEL, read_codex_history
+    from neuralmeter.ui.app import _hud_payloads_from_snapshot
+    from neuralmeter.ui.hud import HudWindow
+
+    now = datetime(2026, 12, 3, 12, tzinfo=UTC)
+    sessions = tmp_path / "codex" / "sessions"
+    archived = tmp_path / "codex" / "archived_sessions"
+
+    def write_copy(path, session_id, input_tokens, output_tokens, *, model="gpt-6.1-sol"):
+        usage = {
+            "input_tokens": input_tokens,
+            "cached_input_tokens": 0,
+            "output_tokens": output_tokens,
+            "reasoning_output_tokens": 0,
+            "total_tokens": input_tokens + output_tokens,
+        }
+        rows = [
+            {"type": "session_meta", "payload": {"id": session_id}},
+            {"type": "turn_context", "payload": {"model": model}},
+            {
+                "type": "event_msg",
+                "payload": {"type": "token_count", "info": {"total_token_usage": usage}},
+                "timestamp": now.isoformat(),
+            },
+        ]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+    write_copy(
+        sessions / "2026" / "12" / "03" / "rollout-a.jsonl",
+        "SYNTHETIC_SHARED_SESSION",
+        10,
+        4,
+    )
+    write_copy(archived / "rollout-b.jsonl", "SYNTHETIC_SHARED_SESSION", 90, 9)
+    write_copy(
+        sessions / "2026" / "12" / "03" / "rollout-independent.jsonl",
+        "SYNTHETIC_INDEPENDENT_SESSION",
+        7,
+        3,
+        model="synthetic-nonpublic-model",
+    )
+    _install_synthetic_readers(
+        monkeypatch,
+        web,
+        {
+            "codex_history": lambda cancel: read_codex_history(
+                consent_granted=True,
+                roots=(sessions, archived),
+                cancel_event=cancel,
+                now=now,
+                timezone=UTC,
+            )
+        },
+    )
+    service_data = tmp_path / "service"
+    service_data.mkdir()
+    service = web.LocalSourceService(service_data)
+    dashboard = LocalDashboard(port=0, service=service, owns_service=False)
+    hud = HudWindow()
+    dashboard.start(open_browser=False)
+    try:
+        hud.show()
+        visibility_deadline = time.monotonic() + 2
+        while not hud.isVisible() and time.monotonic() < visibility_deadline:
+            qapp.processEvents()
+            time.sleep(0.01)
+        qapp.processEvents()
+        assert hud.isVisible()
+        service.set_consent("codex_history", True)
+        deadline = time.monotonic() + 3
+        snapshot = service.get_snapshot()
+        while time.monotonic() < deadline:
+            snapshot = service.get_snapshot()
+            if snapshot["sources"]["codex_history"]["status"] == "partial":
+                break
+            time.sleep(0.01)
+        assert snapshot["sources"]["codex_history"]["status"] == "partial"
+
+        with urlopen(dashboard.url + "api/snapshot", timeout=3) as response:
+            api = json.loads(response.read())
+        history = api["sources"]["codex_history"]
+        assert history["coverage_partial"] is True
+        assert history["totals"]["input_tokens"] is None
+        assert history["totals"]["output_tokens"] is None
+        for period in ("today", "last_7_days", "history"):
+            rows = history["periods"][period]["models"]
+            unknown = next(row for row in rows if row["model"] == UNKNOWN_MODEL)
+            assert (unknown["input_tokens"], unknown["output_tokens"]) == (7, 3)
+            assert unknown["coverage_partial"] is True
+        assert "synthetic-nonpublic-model" not in json.dumps(api)
+
+        payload = _hud_payloads_from_snapshot(api)["codex"]
+        hud.set_codex_status(payload)
+        qapp.processEvents()
+        assert hud.isVisible()
+        assert payload["history"]["coverage_partial"] is True
+        assert payload["history"]["totals"] == {
+            "input_tokens": None,
+            "output_tokens": None,
+        }
+        assert "parcial" in hud.codex_status.text()
+        assert "entrada —" in hud.codex_status.text()
+        assert "saída —" in hud.codex_status.text()
+        assert "7" not in hud.codex_status.text()
+        assert "3" not in hud.codex_status.text()
+        assert "10" not in hud.codex_status.text()
+        assert "90" not in hud.codex_status.text()
+        assert "SYNTHETIC_SHARED_SESSION" not in json.dumps(api)
+        assert "SYNTHETIC_INDEPENDENT_SESSION" not in json.dumps(api)
+    finally:
+        dashboard.close()
+        service.close()
+        hud.close()
+    assert all(not worker.thread.is_alive() for worker in service.workers.values())
+    assert not service.identity_thread.is_alive()
+
+
 def test_snapshot_payload_key_inventory_is_explicit():
     import neuralmeter.web as web
 
@@ -960,23 +1371,463 @@ def test_snapshot_payload_key_inventory_is_explicit():
         )
     )
     agy = web._agy_dto({"status": "available", "models": [], "periods": {}})
-    api_keys = set().union(*(set(item) for item in (claude, codex, agy)))
+    antigravity = web._antigravity_dto(
+        SimpleNamespace(
+            status="available",
+            buckets=[],
+            observed_at=datetime.now(UTC),
+            identity=None,
+            coverage_partial=False,
+        )
+    )
+    api_keys = set().union(*(set(item) for item in (claude, codex, agy, antigravity)))
     data_keys = api_keys - web._SOURCE_METADATA_FIELDS
     assert data_keys == web._SOURCE_DATA_FIELDS
     assert api_keys == web._SOURCE_DATA_FIELDS | web._SOURCE_METADATA_FIELDS
 
 
-def test_expired_quota_window_does_not_expire_other_window(dashboard):
-    source = dashboard.service.snapshot["sources"]["claude"]
+@pytest.mark.parametrize(
+    ("reset_at", "expired"),
+    [
+        (None, False),
+        ("invalid-reset", False),
+        ("2026-12-03T12:00:00", False),
+        ("2027-12-05T12:00:00+00:00", False),
+        ("2026-12-03T11:59:59+00:00", True),
+    ],
+)
+def test_quota_without_valid_reset_is_unknown_in_api_and_hud(
+    tmp_path, monkeypatch, reset_at, expired
+):
+    import neuralmeter.web as web
+    from neuralmeter.ui.app import _hud_payloads_from_snapshot
+
+    wall_now = [datetime(2026, 12, 3, 12, tzinfo=UTC)]
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            value = wall_now[0]
+            return value.astimezone(tz) if tz else value.replace(tzinfo=None)
+
+    monkeypatch.setattr(web, "datetime", FixedDateTime)
+    _install_synthetic_readers(monkeypatch, web, {})
+    value = SimpleNamespace(
+        status="available",
+        auth_status="authenticated",
+        five_hour=SimpleNamespace(percent=77, reset_at=reset_at),
+        seven_day=SimpleNamespace(percent=55, reset_at=reset_at),
+        observed_at=wall_now[0],
+    )
+    dto = web._claude_dto(value)
+    snapshot = web._new_snapshot()
+    snapshot["sources"]["claude"].update(dto)
+    hud = _hud_payloads_from_snapshot(snapshot)["claude"]
+
+    assert dto["quotas"][0]["percent"] is None
+    assert dto["quotas"][0]["reset_at"] is None
+    assert dto["quotas"][0]["expired"] is expired
+    assert hud["five_hour"]["percent"] is None
+
+
+def test_missing_reset_is_unknown_for_all_official_quota_dtos_and_hud():
+    import neuralmeter.web as web
+    from neuralmeter.ui.app import _hud_payloads_from_snapshot
+
     now = datetime.now(UTC)
-    source["quotas"] = [
-        {"label": "expired", "percent": 77, "reset_at": (now - timedelta(seconds=1)).isoformat()},
-        {"label": "fresh", "percent": 33, "reset_at": (now + timedelta(hours=1)).isoformat()},
-    ]
-    current = dashboard.service.get_snapshot()["sources"]["claude"]
-    assert current["quotas"][0]["percent"] is None
-    assert current["quotas"][0]["expired"] is True
-    assert current["quotas"][1]["percent"] == 33
+    window = SimpleNamespace(percent=77, reset_at=None)
+    claude = web._claude_dto(
+        SimpleNamespace(
+            status="available",
+            auth_status="authenticated",
+            five_hour=window,
+            seven_day=window,
+            observed_at=now,
+        )
+    )
+    codex = web._codex_dto(
+        SimpleNamespace(
+            status="available",
+            windows=[SimpleNamespace(scope="primary", percent=77, reset_at=None)],
+            observed_at=now,
+            coverage_partial=False,
+        )
+    )
+    antigravity = web._antigravity_dto(
+        SimpleNamespace(
+            status="available",
+            buckets=[
+                SimpleNamespace(
+                    bucket_id="synthetic",
+                    model="gemini-2.5-pro",
+                    window="day",
+                    used_percent=77,
+                    reset_at=None,
+                )
+            ],
+            observed_at=now,
+            identity=None,
+            coverage_partial=False,
+        )
+    )
+    snapshot = web._new_snapshot()
+    snapshot["sources"]["claude"].update(claude)
+    snapshot["sources"]["codex"].update(codex)
+    snapshot["sources"]["antigravity"].update(antigravity)
+    hud = _hud_payloads_from_snapshot(snapshot)
+
+    assert claude["quotas"][0]["percent"] is None
+    assert codex["quotas"][0]["percent"] is None
+    assert antigravity["quotas"][0]["percent"] is None
+    assert hud["claude"]["five_hour"]["percent"] is None
+    assert hud["codex"]["windows"][0]["percent"] is None
+    assert hud["antigravity"]["buckets"][0]["used_percent"] is None
+
+
+@pytest.mark.parametrize(
+    ("seconds_until_reset", "expired"),
+    [(1, False), (0, True), (-1, True)],
+)
+def test_expired_quota_window_does_not_expire_other_window(
+    tmp_path, monkeypatch, seconds_until_reset, expired
+):
+    import neuralmeter.web as web
+
+    wall_now = [datetime(2026, 12, 3, 12, tzinfo=UTC)]
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            value = wall_now[0]
+            return value.astimezone(tz) if tz else value.replace(tzinfo=None)
+
+    monkeypatch.setattr(web, "datetime", FixedDateTime)
+    _install_synthetic_readers(monkeypatch, web, {})
+    service = web._SourceService(tmp_path, monotonic=lambda: 50.0)
+    try:
+        source_name = "antigravity"
+        expired_reset = (wall_now[0] + timedelta(seconds=seconds_until_reset)).isoformat()
+        valid_reset = (wall_now[0] + timedelta(hours=1)).isoformat()
+        sentinel = 9876543210123
+        source = service.snapshot["sources"][source_name]
+        source.update(
+            {
+                "status": "available",
+                "status_label": "Dados disponíveis",
+                "consent": True,
+                "installed": True,
+                "auth_status": "authenticated",
+                "quotas": [
+                    {"label": "5 horas", "percent": 77, "reset_at": expired_reset},
+                    {"label": "7 dias", "percent": 33, "reset_at": valid_reset},
+                ],
+                "buckets": [
+                    {
+                        "bucket_id": "expired",
+                        "model": "gemini-2.5-pro",
+                        "window": "day",
+                        "used_percent": 77,
+                        "reset_at": expired_reset,
+                    },
+                    {
+                        "bucket_id": "valid",
+                        "model": "gemini-2.5-pro",
+                        "window": "week",
+                        "used_percent": 33,
+                        "reset_at": valid_reset,
+                    },
+                ],
+                "models": [{"model": "gemini-2.5-pro", "input_tokens": sentinel}],
+                "periods": {"today": {"models": [{"output_tokens": sentinel}]}},
+                "totals": dict.fromkeys(web._SOURCE_TOTAL_FIELDS, sentinel),
+                "coverage_partial": True,
+                "observed_at": wall_now[0].isoformat(),
+                "identity_known": True,
+            }
+        )
+        service.settings[web.CONSENT_KEYS[source_name]] = True
+        service.snapshot_observed_mono[source_name] = 50.0
+
+        result = service.get_snapshot()["sources"][source_name]
+        assert result["status"] == "available"
+        assert result["auth_status"] == "authenticated"
+        assert result["consent"] is True and result["installed"] is True
+        assert result["quotas"][0]["percent"] == (None if expired else 77)
+        assert result["quotas"][1]["percent"] == 33
+        assert result["buckets"][0]["used_percent"] == (None if expired else 77)
+        assert result["buckets"][1]["used_percent"] == 33
+        if expired:
+            assert result["quotas"][0]["reset_at"] is None
+            assert result["quotas"][0]["expired"] is True
+            assert result["buckets"][0]["reset_at"] is None
+        assert result["models"][0]["input_tokens"] == sentinel
+        assert result["periods"]["today"]["models"][0]["output_tokens"] == sentinel
+        assert result["totals"] == dict.fromkeys(web._SOURCE_TOTAL_FIELDS, sentinel)
+        assert result["coverage_partial"] is True
+        assert result["observed_at"] == wall_now[0].isoformat()
+        assert result["identity_known"] is True
+    finally:
+        service.close()
+
+
+def test_ttl_fences_callback_started_before_expiration(tmp_path, monkeypatch):
+    import neuralmeter.web as web
+    from neuralmeter.ui.app import _hud_payloads_from_snapshot
+
+    clock = [1000.0]
+    wall_now = [datetime(2026, 12, 3, 12, tzinfo=UTC)]
+    started = threading.Event()
+    release = threading.Event()
+    reads = []
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            value = wall_now[0]
+            return value.astimezone(tz) if tz else value.replace(tzinfo=None)
+
+    monkeypatch.setattr(web, "datetime", FixedDateTime)
+    observed_at = wall_now[0]
+    window = SimpleNamespace(percent=77, reset_at=observed_at + timedelta(hours=1))
+    value = SimpleNamespace(
+        status="available",
+        auth_status="authenticated",
+        five_hour=window,
+        seven_day=window,
+        observed_at=observed_at,
+        identity=None,
+        retry_after=None,
+    )
+
+    def reader(_cancel):
+        reads.append("read")
+        started.set()
+        assert release.wait(timeout=3)
+        return value
+
+    _install_synthetic_readers(monkeypatch, web, {"claude": reader})
+    service = web._SourceService(tmp_path, monotonic=lambda: clock[0])
+    try:
+        service.set_consent("claude", True, persist=False)
+        assert started.wait(timeout=2)
+        generation = service.workers["claude"].current_generation()
+        source = service.snapshot["sources"]["claude"]
+        source.update(web._claude_dto(value))
+        service.snapshot_observed_mono["claude"] = clock[0] - web.SOURCE_SNAPSHOT_TTL_SECONDS + 5
+        assert service.get_snapshot()["sources"]["claude"]["quotas"][0]["percent"] == 77
+
+        clock[0] += 6
+        expired = service.get_snapshot()
+        assert expired["sources"]["claude"]["status"] == "unknown"
+        assert expired["sources"]["claude"]["quotas"] == []
+        wall_now[0] = observed_at + timedelta(days=1)
+        assert wall_now[0].date() != observed_at.date()
+        release.set()
+        _wait_for_worker_idle(service.workers["claude"])
+
+        after_callback = service.get_snapshot()
+        assert after_callback["sources"]["claude"]["status"] == "unknown"
+        assert after_callback["sources"]["claude"]["quotas"] == []
+        hud = _hud_payloads_from_snapshot(after_callback)["claude"]
+        assert hud["five_hour"]["percent"] is None
+        assert hud["seven_day"]["percent"] is None
+        assert reads == ["read"]
+        assert service.workers["claude"].current_generation() == generation
+    finally:
+        release.set()
+        service.close()
+
+
+def test_consent_disconnect_snapshot_is_atomic_for_api_and_hud(tmp_path, monkeypatch):
+    import neuralmeter.web as web
+    from neuralmeter.ui.app import _hud_payloads_from_snapshot
+
+    _install_synthetic_readers(monkeypatch, web, {})
+    service = web._SourceService(tmp_path)
+    reader_waiting = threading.Event()
+    allow_reader = threading.Event()
+    source_name = "claude"
+    try:
+        service.settings[web.CONSENT_KEYS[source_name]] = True
+        source = service.snapshot["sources"][source_name]
+        source.update(
+            {
+                "status": "available",
+                "quotas": [
+                    {"label": "5 horas", "percent": 77, "reset_at": None},
+                    {"label": "7 dias", "percent": 55, "reset_at": None},
+                ],
+            }
+        )
+        original_lock = service.settings_lock
+
+        class GatedSettingsLock:
+            def __enter__(self):
+                if threading.current_thread().name == "snapshot-race-reader":
+                    reader_waiting.set()
+                    assert allow_reader.wait(timeout=3)
+                original_lock.acquire()
+                return self
+
+            def __exit__(self, *_args):
+                original_lock.release()
+
+        service.settings_lock = GatedSettingsLock()
+        results = {}
+
+        def capture_snapshot():
+            results["snapshot"] = service.get_snapshot()
+
+        reader_thread = threading.Thread(target=capture_snapshot, name="snapshot-race-reader")
+        reader_thread.start()
+        assert reader_waiting.wait(timeout=2)
+        service.set_consent(source_name, False)
+        allow_reader.set()
+        reader_thread.join(timeout=2)
+        assert not reader_thread.is_alive()
+
+        api_source = results["snapshot"]["sources"][source_name]
+        assert api_source["consent"] is False
+        assert api_source["quotas"] == []
+        hud = _hud_payloads_from_snapshot(results["snapshot"])[source_name]
+        assert hud["five_hour"]["percent"] is None
+        assert hud["seven_day"]["percent"] is None
+    finally:
+        allow_reader.set()
+        service.close()
+
+
+def test_expired_reset_fences_late_callback(tmp_path, monkeypatch):
+    import neuralmeter.web as web
+
+    wall_now = [datetime(2026, 12, 3, 12, tzinfo=UTC)]
+    monotonic = [50.0]
+    started = threading.Event()
+    release = threading.Event()
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            value = wall_now[0]
+            return value.astimezone(tz) if tz else value.replace(tzinfo=None)
+
+    monkeypatch.setattr(web, "datetime", FixedDateTime)
+    reset_at = wall_now[0] + timedelta(seconds=1)
+    window = SimpleNamespace(percent=77, reset_at=wall_now[0] + timedelta(hours=1))
+    value = SimpleNamespace(
+        status="available",
+        auth_status="authenticated",
+        five_hour=window,
+        seven_day=window,
+        observed_at=wall_now[0],
+        identity=None,
+        retry_after=None,
+    )
+
+    def reader(_cancel):
+        started.set()
+        assert release.wait(timeout=3)
+        return value
+
+    _install_synthetic_readers(monkeypatch, web, {"claude": reader})
+    service = web._SourceService(tmp_path, monotonic=lambda: monotonic[0])
+    try:
+        service.set_consent("claude", True, persist=False)
+        assert started.wait(timeout=2)
+        source = service.snapshot["sources"]["claude"]
+        source.update(
+            {
+                "status": "available",
+                "auth_status": "authenticated",
+                "quotas": [
+                    {"label": "5 horas", "percent": 77, "reset_at": reset_at.isoformat()},
+                    {
+                        "label": "7 dias",
+                        "percent": 55,
+                        "reset_at": (reset_at + timedelta(days=7)).isoformat(),
+                    },
+                ],
+            }
+        )
+        service.snapshot_observed_mono["claude"] = monotonic[0]
+        wall_now[0] = reset_at
+        expired = service.get_snapshot()["sources"]["claude"]
+        assert expired["status"] == "available"
+        assert expired["quotas"][0]["percent"] is None
+        assert expired["quotas"][1]["percent"] == 55
+        assert expired["quotas"][1]["reset_at"] == (reset_at + timedelta(days=7)).isoformat()
+
+        release.set()
+        _wait_for_worker_idle(service.workers["claude"])
+        after_callback = service.get_snapshot()["sources"]["claude"]
+        assert after_callback["status"] == "available"
+        assert after_callback["quotas"][0]["percent"] is None
+        assert after_callback["quotas"][1]["percent"] == 55
+    finally:
+        release.set()
+        service.close()
+
+
+def test_callback_publication_revalidates_expired_quota_without_dropping_other_window(
+    tmp_path, monkeypatch
+):
+    import neuralmeter.web as web
+
+    wall_now = [datetime(2026, 12, 3, 12, tzinfo=UTC)]
+    dto_built = threading.Event()
+    allow_publish = threading.Event()
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            value = wall_now[0]
+            return value.astimezone(tz) if tz else value.replace(tzinfo=None)
+
+    monkeypatch.setattr(web, "datetime", FixedDateTime)
+    five_hour_reset = wall_now[0] + timedelta(seconds=1)
+    seven_day_reset = wall_now[0] + timedelta(days=7)
+    value = SimpleNamespace(
+        status="available",
+        auth_status="authenticated",
+        five_hour=SimpleNamespace(percent=77, reset_at=five_hour_reset),
+        seven_day=SimpleNamespace(percent=55, reset_at=seven_day_reset),
+        observed_at=wall_now[0],
+        identity=None,
+        retry_after=None,
+    )
+
+    def reader(_cancel):
+        return value
+
+    _install_synthetic_readers(monkeypatch, web, {"claude": reader})
+    original_dto = web._claude_dto
+
+    def gated_dto(result):
+        dto = original_dto(result)
+        dto_built.set()
+        assert allow_publish.wait(timeout=3)
+        return dto
+
+    monkeypatch.setattr(web, "_claude_dto", gated_dto)
+    service = web._SourceService(tmp_path, monotonic=lambda: 50.0)
+    try:
+        service.set_consent("claude", True, persist=False)
+        assert dto_built.wait(timeout=2)
+        wall_now[0] = five_hour_reset
+        allow_publish.set()
+        _wait_for_worker_idle(service.workers["claude"])
+
+        source = service.get_snapshot()["sources"]["claude"]
+        assert source["status"] == "available"
+        assert source["quotas"][0]["percent"] is None
+        assert source["quotas"][0]["reset_at"] is None
+        assert source["quotas"][0]["expired"] is True
+        assert source["quotas"][1]["percent"] == 55
+        assert source["quotas"][1]["reset_at"] == seven_day_reset.isoformat()
+        assert service.snapshot_epochs["claude"] == 1
+    finally:
+        allow_publish.set()
+        service.close()
 
 
 def test_provider_exception_clears_previously_published_quota(tmp_path, monkeypatch):
@@ -1011,6 +1862,9 @@ def test_provider_exception_clears_previously_published_quota(tmp_path, monkeypa
                 "claude": reader,
                 "codex": lambda _cancel: None,
                 "antigravity_cli": lambda _cancel: {},
+                "claude_history": lambda _cancel: None,
+                "codex_history": lambda _cancel: None,
+                "antigravity": lambda _cancel: None,
             }
         ),
     )
@@ -1080,6 +1934,9 @@ def test_unavailable_fetch_clears_nested_antigravity_usage_payload(tmp_path, mon
                 "claude": lambda _cancel: None,
                 "codex": lambda _cancel: None,
                 "antigravity_cli": reader,
+                "claude_history": lambda _cancel: None,
+                "codex_history": lambda _cancel: None,
+                "antigravity": lambda _cancel: None,
             }
         ),
     )
@@ -1140,6 +1997,9 @@ def test_mutation_requires_same_origin_session_and_csrf(tmp_path, monkeypatch):
                 "claude": lambda _cancel: reads.append("claude"),
                 "codex": lambda _cancel: reads.append("codex"),
                 "antigravity_cli": lambda _cancel: (reads.append("agy"), result)[1],
+                "claude_history": lambda _cancel: None,
+                "codex_history": lambda _cancel: None,
+                "antigravity": lambda _cancel: None,
             }
         ),
     )

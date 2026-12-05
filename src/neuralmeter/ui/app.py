@@ -4,6 +4,8 @@ import json
 import os
 import signal
 import sys
+import webbrowser
+from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QTimer
@@ -37,9 +39,145 @@ from neuralmeter.ui.settings import (
     save_settings,
 )
 from neuralmeter.ui.tray import build_tray
+from neuralmeter.web import CONSENT_KEYS, SOURCES
 
 
-def run_app(argv: list[str] | None = None) -> int:
+def _parse_snapshot_datetime(value) -> datetime | None:
+    if isinstance(value, datetime):
+        return value
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
+
+def _history_hud_payload(source: dict) -> dict:
+    totals = source.get("totals") if isinstance(source.get("totals"), dict) else {}
+    return {
+        "status": source.get("status", "unknown"),
+        "consent": source.get("consent") is True,
+        "totals": {
+            "input_tokens": totals.get("input_tokens"),
+            "output_tokens": totals.get("output_tokens"),
+        },
+        "coverage_partial": bool(source.get("coverage_partial")),
+    }
+
+
+def _hud_payloads_from_snapshot(snapshot: dict) -> dict[str, dict]:
+    sources = snapshot.get("sources") if isinstance(snapshot, dict) else None
+    sources = sources if isinstance(sources, dict) else {}
+    claude = sources.get("claude") if isinstance(sources.get("claude"), dict) else {}
+    codex = sources.get("codex") if isinstance(sources.get("codex"), dict) else {}
+    antigravity = sources.get("antigravity") if isinstance(sources.get("antigravity"), dict) else {}
+    antigravity_cli = (
+        sources.get("antigravity_cli") if isinstance(sources.get("antigravity_cli"), dict) else {}
+    )
+    claude_history = (
+        sources.get("claude_history") if isinstance(sources.get("claude_history"), dict) else {}
+    )
+    codex_history = (
+        sources.get("codex_history") if isinstance(sources.get("codex_history"), dict) else {}
+    )
+    claude_quotas = {
+        item.get("label"): item
+        for item in claude.get("quotas", [])
+        if isinstance(item, dict) and isinstance(item.get("label"), str)
+    }
+    auth_labels = {
+        "Sessão autenticada": "authenticated",
+        "Sessão não autenticada": "not_authenticated",
+        "Método de autenticação não suportado": "unsupported_auth",
+        "Autenticação necessária": "auth_required",
+    }
+    codex_windows = []
+    for item in codex.get("quotas", [])[:256]:
+        if not isinstance(item, dict):
+            continue
+        label = item.get("label")
+        scope = (
+            "primary" if label == "Principal" else "secondary" if label == "Secundária" else None
+        )
+        if scope is None:
+            continue
+        codex_windows.append(
+            {
+                "scope": scope,
+                "limit_id": "codex",
+                "limit_name": label,
+                "percent": item.get("percent"),
+                "reset_at": _parse_snapshot_datetime(item.get("reset_at")),
+                "window_minutes": None,
+            }
+        )
+    buckets = []
+    for item in antigravity.get("buckets", [])[:256]:
+        if not isinstance(item, dict):
+            continue
+        buckets.append(
+            {
+                "bucket_id": item.get("bucket_id"),
+                "model": item.get("model"),
+                "window": item.get("window"),
+                "used_percent": item.get("used_percent"),
+                "reset_at": _parse_snapshot_datetime(item.get("reset_at")),
+            }
+        )
+    return {
+        "claude": {
+            "status": claude.get("status", "unknown"),
+            "auth_status": auth_labels.get(claude.get("auth_status"), "unknown"),
+            "observed_at": _parse_snapshot_datetime(claude.get("observed_at")),
+            "history": _history_hud_payload(claude_history),
+            "five_hour": {
+                "percent": (claude_quotas.get("5 horas") or {}).get("percent"),
+                "reset_at": _parse_snapshot_datetime(
+                    (claude_quotas.get("5 horas") or {}).get("reset_at")
+                ),
+            },
+            "seven_day": {
+                "percent": (claude_quotas.get("7 dias") or {}).get("percent"),
+                "reset_at": _parse_snapshot_datetime(
+                    (claude_quotas.get("7 dias") or {}).get("reset_at")
+                ),
+            },
+        },
+        "codex": {
+            "status": codex.get("status", "unknown"),
+            "observed_at": _parse_snapshot_datetime(codex.get("observed_at")),
+            "coverage_partial": bool(codex.get("coverage_partial")),
+            "history": _history_hud_payload(codex_history),
+            "windows": codex_windows,
+        },
+        "antigravity": {
+            "status": antigravity.get("status", "unknown"),
+            "observed_at": _parse_snapshot_datetime(antigravity.get("observed_at")),
+            "coverage_partial": bool(antigravity.get("coverage_partial")),
+            "identity_known": antigravity.get("identity_known") is True,
+            "buckets": buckets,
+        },
+        "antigravity_cli": {
+            "status": antigravity_cli.get("discovery_status", "unknown"),
+            "version": antigravity_cli.get("version"),
+            "history_status": antigravity_cli.get("status", "unknown"),
+            "consent": antigravity_cli.get("consent") is True,
+            "totals": antigravity_cli.get("totals"),
+            "observed_at": _parse_snapshot_datetime(antigravity_cli.get("observed_at")),
+        },
+    }
+
+
+def run_app(
+    argv: list[str] | None = None,
+    *,
+    source_service=None,
+    dashboard=None,
+) -> int:
+    if source_service is not None:
+        return _run_shared_app(argv, source_service, dashboard)
     app = QApplication(sys.argv if argv is None else ["neuralmeter", *argv])
     app.setQuitOnLastWindowClosed(False)
     app_icon = load_app_icon()
@@ -315,6 +453,9 @@ def run_app(argv: list[str] | None = None) -> int:
         toggle_source,
         hud,
         on_refresh=refresh_collectors,
+        on_discovered=lambda source, data: (
+            hud.set_antigravity_cli_status(data) if source == "antigravity_cli" else None
+        ),
     )
     hud.set_connections_callback(connections_dialog.show)
     hud.set_cli_status({"status": "unknown" if cli_enabled else "not_connected"})
@@ -415,3 +556,263 @@ def run_app(argv: list[str] | None = None) -> int:
         identity_probes.join(timeout=5)
         collectors.shutdown()
         collectors.join_all(timeout=5)
+
+
+def _run_shared_app(argv: list[str] | None, service, dashboard) -> int:
+    app = QApplication.instance() or QApplication(["neuralmeter"])
+    app.setQuitOnLastWindowClosed(False)
+    app_icon = load_app_icon()
+    if app_icon is not None:
+        app.setWindowIcon(app_icon)
+    settings = dict(service.settings)
+    cli_enabled = settings.get("claude_cli_enabled") is True
+    codex_enabled = settings.get("codex_cli_enabled") is True
+    antigravity_enabled = settings.get("antigravity_enabled") is True
+    quota_visibility = parse_quota_visibility(settings.get("quota_visibility"))
+    tray_ok = QSystemTrayIcon.isSystemTrayAvailable()
+    tray = None
+    connections_dialog = None
+    settings_error_reported = False
+
+    def report_settings_error() -> None:
+        nonlocal settings_error_reported
+        if settings_error_reported:
+            return
+        settings_error_reported = True
+        message = "Configurações não salvas; arquivo existente inválido ou inacessível."
+        hud.setToolTip(message)
+        if connections_dialog is not None:
+            connections_dialog.show_settings_error(message)
+        if tray is not None:
+            tray.setToolTip(message)
+            if tray_ok:
+                tray.showMessage(
+                    "NeuralMeter",
+                    message,
+                    QSystemTrayIcon.MessageIcon.Warning,
+                    5000,
+                )
+
+    def update_settings(values: dict) -> bool:
+        nonlocal settings_error_reported
+        try:
+            updated = service.update_settings(values)
+        except (OSError, RuntimeError, ValueError):
+            report_settings_error()
+            return False
+        settings_error_reported = False
+        settings.update(updated)
+        hud.setToolTip("")
+        if tray is not None:
+            tray.setToolTip("NeuralMeter")
+        if connections_dialog is not None:
+            connections_dialog.clear_settings_error()
+        return True
+
+    def on_moved(x: int, y: int) -> None:
+        update_settings({"hud_pos": [x, y]})
+
+    def on_compact_changed(value: bool) -> None:
+        update_settings({"compact": bool(value)})
+
+    def on_opacity_changed(value: int) -> None:
+        update_settings({"opacity": value})
+
+    def on_click_through_changed(value: bool) -> None:
+        update_settings({"click_through": bool(value)})
+
+    hud = HudWindow(
+        on_moved=on_moved,
+        compact=bool(settings.get("compact")),
+        on_compact_changed=on_compact_changed,
+        opacity=clamp_opacity(settings.get("opacity")),
+        click_through=bool(settings.get("click_through")) and tray_ok,
+    )
+    hud.set_quota_visibility(quota_visibility, resize=False)
+
+    def toggle_source(source: str, enabled: bool) -> None:
+        try:
+            service.set_consent(source, bool(enabled))
+        except (OSError, RuntimeError):
+            report_settings_error()
+            sync_consent_widgets(source, service.settings.get(CONSENT_KEYS[source]) is True)
+
+    def refresh_sources(sources: tuple[str, ...]) -> None:
+        for source in sources:
+            service.refresh(source)
+
+    def on_discovered(source: str, data: dict) -> None:
+        if source == "antigravity_cli":
+            service.set_discovery_state(
+                source,
+                data.get("status", "unknown"),
+                data.get("version"),
+            )
+
+    enabled_sources = {
+        "claude": cli_enabled,
+        "codex": codex_enabled,
+        "antigravity": antigravity_enabled,
+        "antigravity_cli": settings.get("antigravity_cli_usage_enabled") is True,
+        "claude_history": settings.get("claude_cli_usage_enabled") is True,
+        "codex_history": settings.get("codex_cli_usage_enabled") is True,
+    }
+    connections_dialog = ConnectionsDialog(
+        enabled_sources,
+        toggle_source,
+        hud,
+        on_refresh=refresh_sources,
+        on_discovered=on_discovered,
+    )
+    hud.set_connections_callback(connections_dialog.show)
+
+    def sync_consent_widgets(source: str, enabled: bool) -> None:
+        connections_dialog.set_enabled(source, enabled)
+        action = {
+            "claude": getattr(tray, "act_cli", None),
+            "codex": getattr(tray, "act_codex", None),
+            "antigravity": getattr(tray, "act_antigravity", None),
+        }.get(source)
+        if action is None:
+            return
+        action.blockSignals(True)
+        action.setChecked(enabled)
+        label = {
+            "claude": "Claude CLI",
+            "codex": "Codex CLI",
+            "antigravity": "Antigravity (experimental)",
+        }[source]
+        action.setText(f"Desconectar {label}" if enabled else f"Conectar {label}")
+        action.blockSignals(False)
+
+    def snapshot_tick() -> None:
+        snapshot = service.get_snapshot()
+        if snapshot == snapshot_tick.last_snapshot:
+            return
+        snapshot_tick.last_snapshot = snapshot
+        for source in SOURCES:
+            sync_consent_widgets(source, snapshot["sources"][source]["consent"] is True)
+        auth_labels = {
+            "Sessão autenticada": "authenticated",
+            "Sessão não autenticada": "not_authenticated",
+            "Método de autenticação não suportado": "unsupported_auth",
+            "Autenticação necessária": "auth_required",
+            "Sessão identificada": "authenticated",
+        }
+        for source in (
+            "claude",
+            "codex",
+            "antigravity",
+            "claude_history",
+            "codex_history",
+        ):
+            state = snapshot["sources"][source]
+            connections_dialog.update_status(
+                source,
+                state["status"],
+                auth_labels.get(state.get("auth_status"), "unknown"),
+            )
+        payloads = _hud_payloads_from_snapshot(snapshot)
+        hud.set_cli_status(payloads["claude"])
+        hud.set_codex_status(payloads["codex"])
+        hud.set_antigravity_status(payloads["antigravity"])
+        hud.set_antigravity_cli_status(payloads["antigravity_cli"])
+
+    snapshot_tick.last_snapshot = None
+    snapshot_timer = QTimer(app)
+    snapshot_timer.timeout.connect(snapshot_tick)
+    snapshot_timer.start(250)
+    snapshot_tick()
+
+    shutdown_timer = QTimer(app)
+    if dashboard is not None:
+        shutdown_timer.timeout.connect(
+            lambda: app.quit() if dashboard.server.shutdown_requested.is_set() else None
+        )
+        shutdown_timer.start(100)
+
+    def quit_app() -> None:
+        if dashboard is not None:
+            dashboard.server.shutdown_requested.set()
+        app.quit()
+
+    def on_privacy_changed(value: bool) -> None:
+        privacy = settings.get("privacy")
+        privacy = dict(privacy) if isinstance(privacy, dict) else {}
+        privacy["hash_conversation_ids"] = bool(value)
+        update_settings({"privacy": privacy})
+
+    def on_notify_changed(value: bool) -> None:
+        update_settings({"notify_renewal": bool(value)})
+
+    def on_quota_visibility_changed(value: dict[str, bool]) -> None:
+        nonlocal quota_visibility
+        updated_visibility = parse_quota_visibility(value)
+        if not update_settings({"quota_visibility": updated_visibility}):
+            if tray is not None:
+                tray.quota_visibility = quota_visibility
+            return
+        quota_visibility = updated_visibility
+        hud.set_quota_visibility(quota_visibility, resize=True)
+
+    def open_dashboard() -> None:
+        if dashboard is not None:
+            webbrowser.open(dashboard.url)
+
+    tray = build_tray(
+        hud,
+        quit_app,
+        conn=None,
+        notify_renewal=bool(settings.get("notify_renewal", True)),
+        on_notify_changed=on_notify_changed,
+        privacy_hash=bool(
+            (settings.get("privacy") or {}).get("hash_conversation_ids", True)
+            if isinstance(settings.get("privacy"), dict)
+            else True
+        ),
+        on_privacy_changed=on_privacy_changed,
+        cli_enabled=cli_enabled,
+        on_cli_changed=lambda value: toggle_source("claude", value),
+        codex_enabled=codex_enabled,
+        on_codex_changed=lambda value: toggle_source("codex", value),
+        antigravity_enabled=antigravity_enabled,
+        on_antigravity_changed=lambda value: toggle_source("antigravity", value),
+        quota_visibility=quota_visibility,
+        on_quota_visibility_changed=on_quota_visibility_changed,
+        on_open_dashboard=open_dashboard if dashboard is not None else None,
+    )
+    if tray_ok:
+        tray.show()
+    hud.opacity_changed.connect(on_opacity_changed)
+    hud.click_through_changed.connect(on_click_through_changed)
+    hud.apply_saved_position(settings.get("hud_pos"))
+    hud.show()
+    signal.signal(signal.SIGINT, lambda *_: quit_app())
+
+    def signal_perf_ready() -> None:
+        ready_file = os.environ.get("NEURALMETER_PERF_READY_FILE")
+        nonce = os.environ.get("NEURALMETER_PERF_NONCE")
+        if not ready_file or not nonce or dashboard is None or not dashboard.thread.is_alive():
+            return
+        target = Path(ready_file).resolve()
+        if target.name != ".neuralmeter-perf-ready.json":
+            return
+        if target.parent != get_data_dir().resolve():
+            return
+        temporary = target.with_name(".neuralmeter-perf-ready.tmp")
+        temporary.write_text(
+            json.dumps({"pid": os.getpid(), "nonce": nonce, "dashboard_url": dashboard.url}),
+            encoding="utf-8",
+        )
+        temporary.replace(target)
+
+    if os.environ.get("NEURALMETER_PERF_READY_FILE"):
+        QTimer.singleShot(0, signal_perf_ready)
+    try:
+        return app.exec()
+    finally:
+        snapshot_timer.stop()
+        shutdown_timer.stop()
+        connections_dialog.shutdown()
+        tray.hide()
+        hud.close()

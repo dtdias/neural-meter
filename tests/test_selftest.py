@@ -1,4 +1,5 @@
 from neuralmeter.__main__ import main
+from neuralmeter.selftest import _check_collections_abc
 
 
 def test_self_test_ok(tmp_path, monkeypatch):
@@ -6,7 +7,7 @@ def test_self_test_ok(tmp_path, monkeypatch):
     out = tmp_path / "out.txt"
     assert main(["--self-test", "--self-test-out", str(out)]) == 0
     lines = out.read_text(encoding="utf-8").splitlines()
-    assert len(lines) == 5
+    assert len(lines) == 6
     assert all(line.endswith(": ok") for line in lines)
 
 
@@ -15,9 +16,10 @@ def test_self_test_fail_icon(tmp_path, monkeypatch):
     monkeypatch.setattr("neuralmeter.ui.icons.app_icon_path", lambda: None)
     out = tmp_path / "out.txt"
     assert main(["--self-test", "--self-test-out", str(out)]) == 1
-    text = out.read_text(encoding="utf-8")
-    assert "app_icon: FAIL" in text
-    assert text.count(": ok") == 4
+    lines = out.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 6
+    assert any(line.startswith("app_icon: FAIL ") for line in lines)
+    assert sum(line.endswith(": ok") for line in lines) == 5
 
 
 def test_legacy_server_only_exits_without_starting_socket(capsys, monkeypatch):
@@ -28,4 +30,10 @@ def test_legacy_server_only_exits_without_starting_socket(capsys, monkeypatch):
 
     monkeypatch.setattr(socket.socket, "bind", forbidden_bind)
     assert main(["--server-only"]) == 2
-    assert "somente fontes CLI" in capsys.readouterr().out
+    assert capsys.readouterr().out == (
+        "--server-only removido: NeuralMeter agora conecta somente fontes CLI via interface.\n"
+    )
+
+
+def test_collections_abc_self_test_probe_imports_expected_callable():
+    _check_collections_abc()

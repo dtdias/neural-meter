@@ -39,6 +39,13 @@ def _check_cli_connectors() -> None:
     import neuralmeter.ui.connections_dialog  # noqa: F401
 
 
+def _check_collections_abc() -> None:
+    from collections.abc import Callable as RuntimeCallable
+
+    if RuntimeCallable is not Callable:
+        raise RuntimeError("collections.abc Callable unavailable")
+
+
 def _check_local_web() -> None:
     import json
 
@@ -69,6 +76,7 @@ CHECKS: list[tuple[str, Callable[[], None]]] = [
     ("db_migrate", _check_db),
     ("app_icon", _check_icon),
     ("cli_connectors", _check_cli_connectors),
+    ("collections_abc", _check_collections_abc),
     ("local_web_loopback", _check_local_web),
 ]
 

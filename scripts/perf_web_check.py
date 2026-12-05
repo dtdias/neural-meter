@@ -7,10 +7,15 @@ import json
 import math
 import os
 import sys
-import tempfile
-import time
 from pathlib import Path
-from urllib.request import urlopen
+
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from perf_check import measure_idle_resources, measure_loopback_snapshot_latency  # noqa: E402
+
+__all__ = ["measure_loopback_snapshot_latency"]
 
 USS_LIMIT_MB = 50.0
 CPU_LIMIT_PCT = 1.0
@@ -26,47 +31,35 @@ def percentile(values: list[float], p: float) -> float:
     return ordered[low] + (ordered[high] - ordered[low]) * (rank - low)
 
 
-def measure(samples: int = 30, idle_seconds: float = 10.0) -> dict:
-    import psutil
-
-    from neuralmeter.web import LocalDashboard
-
-    with tempfile.TemporaryDirectory(prefix="neuralmeter-web-perf-") as temporary:
-        dashboard = LocalDashboard(port=0, data_dir=Path(temporary))
-        dashboard.start(open_browser=False)
-        process = psutil.Process(os.getpid())
-        try:
-            with urlopen(dashboard.url + "api/snapshot", timeout=2) as response:
-                if response.status != 200:
-                    raise RuntimeError(f"snapshot HTTP {response.status}")
-                response.read()
-            process.cpu_percent(None)
-            deadline = time.monotonic() + idle_seconds
-            while time.monotonic() < deadline:
-                time.sleep(min(0.1, deadline - time.monotonic()))
-            cpu = process.cpu_percent(None) / (psutil.cpu_count(logical=True) or 1)
-            uss = process.memory_full_info().uss / 2**20
-
-            timings = []
-            for _ in range(samples):
-                started = time.perf_counter()
-                with urlopen(dashboard.url + "api/snapshot", timeout=2) as response:
-                    if response.status != 200:
-                        raise RuntimeError(f"snapshot HTTP {response.status}")
-                    response.read()
-                timings.append((time.perf_counter() - started) * 1000)
-        finally:
-            dashboard.close()
+def measure(
+    samples: int = 30,
+    idle_seconds: float = 10.0,
+    artifact_dir: Path | str | None = None,
+) -> dict:
+    if samples < 1 or idle_seconds < 0:
+        raise ValueError("samples must be positive; idle_seconds non-negative")
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    result = measure_idle_resources(
+        warmup=0,
+        cpu_samples=max(1, math.ceil(idle_seconds)),
+        frames=1,
+        artifact_dir=artifact_dir,
+        http_samples=samples,
+    )
     return {
         "scope": (
-            "LocalDashboard Python process; loopback HTTP GET /api/snapshot; "
-            "provider calls excluded"
+            "one NeuralMeter process with LocalSourceService, loopback Dashboard, "
+            "visible HUD/tray; provider calls and browser rendering excluded"
         ),
-        "uss_mb": round(uss, 2),
-        "cpu_pct_avg": round(cpu, 3),
-        "http_requests": len(timings),
-        "http_snapshot_p50_ms": round(percentile(timings, 50), 2),
-        "http_snapshot_p95_ms": round(percentile(timings, 95), 2),
+        "uss_mb": result["uss_mb"],
+        "cpu_pct_avg": result["cpu_pct_avg"],
+        "measured_process_count": result["measured_process_count"],
+        "http_requests": result["http_requests"],
+        "http_snapshot_p50_ms": result["http_snapshot_p50_ms"],
+        "http_snapshot_p95_ms": result["http_snapshot_p95_ms"],
+        "readiness": result["readiness"],
+        "http_latency_evidence": result["http_latency_evidence"],
+        "app_stderr_path": result["app_stderr_path"],
     }
 
 
@@ -89,10 +82,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--report-only", action="store_true")
     parser.add_argument("--samples", type=int, default=30)
     parser.add_argument("--idle-seconds", type=float, default=10.0)
+    parser.add_argument("--artifact-dir", type=Path)
     args = parser.parse_args(argv)
     if args.samples < 1 or args.idle_seconds < 0:
         parser.error("--samples must be positive; --idle-seconds non-negative")
-    result = measure(args.samples, args.idle_seconds)
+    result = measure(args.samples, args.idle_seconds, args.artifact_dir)
     failures = evaluate(result)
     result["fails"] = failures
     print(json.dumps(result, indent=None if args.json else 2))

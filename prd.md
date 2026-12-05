@@ -1,25 +1,27 @@
-# Documento de Requisitos de Produto (PRD) — NeuralMeter local web
+# Documento de Requisitos de Produto (PRD) — NeuralMeter local UI
 
 **Produto:** NeuralMeter  
-**Plataforma:** Windows, interface web local
+**Plataforma:** Windows, Dashboard web local e HUD/tray PySide6
 **Versão:** 0.2.x (CLI-only transition)
 **Status:** Especificação vigente: seção 0; seções anteriores preservadas como histórico, não normativas.
 
 ---
 
-## 0. Escopo vigente — 2026-11-16
+## 0. Escopo vigente — 2026-12-02
 
-Interface apresentada em navegador local, servida exclusivamente em `127.0.0.1:8766` (porta configurável). Origem dos dados permanece **Claude Code**, **Codex CLI** e **Antigravity CLI** opt-in. Não existe coleta de conversas/browser, extensão ou servidor WebSocket; fontes Web antigas e release notes continuam como histórico, sem alteração retroativa.
+Execução normal abre Dashboard em navegador local e HUD/tray simultaneamente. Dashboard servido exclusivamente em `127.0.0.1:8766` (porta configurável); `--no-browser` suprime apenas abertura automática do navegador. HUD recebe snapshot sanitizado por adaptador em processo. As duas interfaces compartilham único `LocalSourceService`, fonte de estado, consentimentos, workers, monitores de identidade, cooldowns e comandos; não criam coletores paralelos. Bandeja inclui ação para abrir Dashboard existente.
 
-- Dashboard web responsivo mostra três fontes, estado de autenticação/consentimento/quota/histórico separado, consentimento opt-in persistente por fonte e atualização autorizada. Preferências visuais não habilitam coleta.
+- Dashboard responsivo e HUD compacto/expandido mostram projeções do mesmo snapshot público sanitizado. Dashboard seleciona histórico local de Claude Code, Codex CLI ou Antigravity CLI por período; HUD mostra resumos e quotas consentidas, sem duplicar tabela/histórico completo.
+- Fontes CLI são **Claude Code**, **Codex CLI** e **Antigravity CLI** (histórico local); **Antigravity IDE** continua fonte experimental separada. Estado de autenticação, instalação, consentimento e quota/histórico permanecem distintos. Consentimento opt-in persistente por fonte; preferência visual, abertura ou visibilidade de interface nunca habilitam coleta.
 - Descoberta é local, read-only e não autoriza coleta. Consentimento opt-in persiste por fonte; preferências de exibição são independentes e preservadas.
-- Startup restaura somente consentimentos persistidos como `True` literal, inicia workers autorizados sem regravar settings e mantém fontes desativadas sem probes de identidade/leitura. Refresh manual obedece intervalo mínimo normal por fonte e `Retry-After`; API/UI diferenciam cooldown de ausência de opt-in.
-- Quota somente por consultas read-only permitidas: Claude Code OAuth/sessão existente e app-server oficial Codex com refresh desabilitado. Antigravity CLI fornece histórico local consentido por modelo; quota oficial Antigravity/Gemini continua desconhecida. Sem login, refresh, inferência, coleta browser, varredura de portas, edição de settings/transcripts/config de provider ou persistência de credenciais, identidade, conteúdo, caminhos e snapshots.
-- Limite/reset ausente, expirado ou incompatível permanece desconhecido; nunca exibir `0%` como substituto. Contagens de entrada, saída e cache mantêm campos distintos; valores derivados de caracteres mostram `~`; histórico ambíguo/incompleto é marcado parcial.
+- Startup restaura somente consentimentos persistidos como `True` literal, inicia workers autorizados sem regravar settings e mantém fontes desativadas sem probes de identidade/leitura. Refresh simultâneo nas duas interfaces obedece intervalo mínimo normal por fonte e `Retry-After`; API/UI diferenciam cooldown de ausência de opt-in e não duplicam fetches.
+- Quota somente por consultas read-only permitidas: Claude Code OAuth/sessão existente e app-server oficial Codex com refresh desabilitado. Históricos de Claude Code e Codex CLI usam opt-ins separados (`claude_cli_usage_enabled`, `codex_cli_usage_enabled`), independentes de quota; leem apenas contadores e metadados allowlisted em layouts JSONL conhecidos. Não consultam auth nem decodificam conteúdo de prompts, respostas ou ferramentas. Antigravity CLI mantém histórico local consentido por modelo; quota oficial CLI/Gemini continua desconhecida e nunca herda quota IDE. Antigravity IDE permanece conector experimental separado via serviço loopback identificado. Sem login, refresh, inferência, coleta browser, varredura de portas, edição de settings/transcripts/config de provider ou persistência de credenciais, identidade, conteúdo, caminhos e snapshots.
+- Limite/reset ausente, expirado ou incompatível permanece desconhecido; nunca exibir `0%` como substituto. Claude deduplica snapshots por request/message/replay IDs e separa entrada, cache-read, cache-create e saída. Codex converte snapshots cumulativos em deltas; cache e reasoning permanecem subconjuntos e resets ambíguos tornam cobertura parcial. Valores derivados de caracteres mostram `~`; histórico incompleto é marcado parcial.
 - TTL, falha, troca de identidade e desconexão limpam todos os campos públicos de quota/uso, incluindo modelos, períodos e totais; totals desconhecidos são `null`, não `0`. Dados privados permanecem apenas em memória efêmera para fencing/backoff e nunca entram na API.
 - Dados SQLite e configurações existentes permanecem intactos na migração; nenhum purge/migração destrutiva por remoção de browser. Retenção histórica não é aplicada automaticamente nesta inicialização CLI-only.
-- Build/installer entregam somente app/Setup. Testes de browser/extensão são N/A por feature removida, não gates aprovados.
-- Perf web mede processo backend e GET snapshot por HTTP loopback; não prova quota real nem renderização do browser. E2E real-browser da UI local continua gate aplicável: deve registrar CSS zoom real (distinto de toolbar zoom/DPI), viewport/DPR e screenshots; testes legados browser/extensão são N/A por remoção de feature.
+- Fechar aba ou ocultar/reabrir HUD não encerra serviço nem muda opt-ins. Sair pela tray ou ação explícita do Dashboard encerra dono comum de forma idempotente, fecha HTTP e faz join de workers/monitores. Falha parcial de startup limpa apenas recursos próprios; nunca mata processos do usuário nem varre portas.
+- Build/installer entregam somente app/Setup. Testes de coleta browser/extensão são N/A por feature removida, não gates aprovados. Testes Qt do HUD e E2E da UI local permanecem gates aplicáveis.
+- Perf mede processo combinado e separa latências Qt/HTTP; não prova quota real, renderização nem DPI físico. E2E real-browser da UI local registra CSS zoom real (distinto de toolbar zoom/DPI), viewport/DPR e screenshots. Testes legados de coleta browser/extensão permanecem N/A.
 
 As seções 1 em diante documentam versões históricas. Em caso de divergência, seção 0 prevalece; não implementar requisitos de coleta Web legados.
 

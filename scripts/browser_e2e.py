@@ -4,30 +4,132 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import ctypes
 import hashlib
 import json
 import os
+import signal
 import struct
 import subprocess
+import sys
 import threading
 import time
+import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
 from playwright.sync_api import Page, sync_playwright
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from neuralmeter.antigravity_usage import read_antigravity_usage
 from neuralmeter.claude_cli import CliSnapshot, QuotaWindow
+from neuralmeter.cli_history import read_claude_history, read_codex_history
 from neuralmeter.codex_cli import CodexWindow
 from neuralmeter.web import LocalDashboard, _SourceService
 
 THEMES = ("graphite", "light", "aurora")
 VIEWPORTS = ((800, 600), (1440, 900))
 DPRS = (1, 1.5, 2)
+SOURCE_LABELS = {
+    "claude": "Claude Code",
+    "codex": "Codex CLI",
+    "antigravity_cli": "Antigravity CLI",
+    "antigravity": "Antigravity IDE (experimental)",
+}
 PRIVATE_FIXTURE = "synthetic-private-prompt-sentinel-never-display"
 SCREENSHOT_CONTEXT: dict = {}
+SOURCE_MANIFEST_PATH: Path | None = None
+SOURCE_MANIFEST_SHA256: str | None = None
+
+
+def _verify_source_manifest_file() -> str:
+    if SOURCE_MANIFEST_PATH is None or SOURCE_MANIFEST_SHA256 is None:
+        raise AssertionError("source snapshot manifest binding is not configured")
+    digest = hashlib.sha256(SOURCE_MANIFEST_PATH.read_bytes()).hexdigest()
+    if digest.casefold() != SOURCE_MANIFEST_SHA256.casefold():
+        raise AssertionError("source snapshot manifest hash changed")
+    return digest
+
+
+def _verify_source_snapshot() -> dict:
+    digest = _verify_source_manifest_file()
+    manifest = json.loads(SOURCE_MANIFEST_PATH.read_text(encoding="utf-8-sig"))
+    if not isinstance(manifest, dict) or manifest.get("schema") != "neuralmeter-source-snapshot-v1":
+        raise AssertionError("unsupported source snapshot manifest schema")
+    files = manifest.get("files")
+    if not isinstance(files, list) or not files:
+        raise AssertionError("source snapshot manifest has no files")
+    root = Path(__file__).resolve().parents[1]
+    seen: set[str] = set()
+    for entry in files:
+        if not isinstance(entry, dict):
+            raise AssertionError("invalid source snapshot manifest entry")
+        relative = entry.get("path")
+        expected = entry.get("sha256")
+        if not isinstance(relative, str) or not isinstance(expected, str):
+            raise AssertionError("source snapshot manifest entry lacks path or hash")
+        source_path = Path(relative)
+        if source_path.is_absolute() or source_path.drive or ".." in source_path.parts:
+            raise AssertionError("source snapshot path escapes repository")
+        key = source_path.as_posix().casefold()
+        if key in seen:
+            raise AssertionError("duplicate source snapshot path")
+        seen.add(key)
+        candidate = root / source_path
+        if candidate.is_symlink() or not candidate.is_file():
+            raise AssertionError(f"source snapshot file missing or linked: {relative}")
+        resolved = candidate.resolve(strict=True)
+        if not resolved.is_relative_to(root):
+            raise AssertionError("source snapshot path escapes repository")
+        actual = hashlib.sha256(resolved.read_bytes()).hexdigest()
+        if actual.casefold() != expected.casefold():
+            raise AssertionError(f"source snapshot file hash changed: {relative}")
+    return {
+        "manifest_path": str(SOURCE_MANIFEST_PATH.resolve()),
+        "manifest_sha256": digest,
+        "file_count": len(files),
+        "files_verified": True,
+    }
+
+
+def _open_process_wait_handle(pid: int):
+    if os.name != "nt":
+        return None
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = (ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong)
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.WaitForSingleObject.argtypes = (ctypes.c_void_p, ctypes.c_ulong)
+    kernel32.WaitForSingleObject.restype = ctypes.c_ulong
+    kernel32.GetExitCodeProcess.argtypes = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong))
+    kernel32.GetExitCodeProcess.restype = ctypes.c_int
+    kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
+    kernel32.CloseHandle.restype = ctypes.c_int
+    handle = kernel32.OpenProcess(0x00101000, False, pid)
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return kernel32, handle
+
+
+def _wait_and_close_process_handle(process_handle, timeout_ms: int) -> tuple[bool, int | None]:
+    if process_handle is None:
+        return False, None
+    kernel32, handle = process_handle
+    try:
+        exited = kernel32.WaitForSingleObject(handle, timeout_ms) == 0
+        if not exited:
+            return False, None
+        exit_code = ctypes.c_ulong()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return True, exit_code.value
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _raise_on_console_break(signum, _frame) -> None:
+    raise KeyboardInterrupt(f"browser E2E interrupted by signal {signum}")
 
 
 def _png_dimensions(path: Path) -> tuple[int, int]:
@@ -38,15 +140,36 @@ def _png_dimensions(path: Path) -> tuple[int, int]:
     return struct.unpack(">II", header[16:24])
 
 
-def _screenshot(page: Page, output: Path, metadata: dict, records: list[dict]) -> None:
-    page.evaluate("window.scrollTo(0, 0)")
-    page.evaluate(
-        """() => document.querySelectorAll('.rail nav, .table-wrap').forEach((element) => {
-          element.scrollLeft = 0;
-        })"""
-    )
+def _assert_source_cards(page: Page) -> None:
+    cards = page.locator("#source-cards article")
+    assert cards.count() == len(SOURCE_LABELS)
+    for source_id, label in SOURCE_LABELS.items():
+        card = page.locator(f'#source-cards article[data-source="{source_id}"]')
+        assert card.count() == 1
+        assert card.get_attribute("aria-label") == label
+
+
+def _screenshot(
+    page: Page,
+    output: Path,
+    metadata: dict,
+    records: list[dict],
+    *,
+    reset_scroll: bool = True,
+) -> None:
+    source_manifest_sha256_before = _verify_source_manifest_file()
+    if reset_scroll:
+        page.evaluate("window.scrollTo(0, 0)")
+        page.evaluate(
+            """() => document.querySelectorAll('.rail nav, .table-wrap').forEach((element) => {
+              element.scrollLeft = 0;
+            })"""
+        )
     page.wait_for_timeout(35)
-    page.screenshot(path=str(output), animations="disabled", full_page=False)
+    page.screenshot(path=str(output), animations="disabled", full_page=False, timeout=15_000)
+    source_manifest_sha256_after = _verify_source_manifest_file()
+    if source_manifest_sha256_before.casefold() != source_manifest_sha256_after.casefold():
+        raise AssertionError("source snapshot manifest changed during screenshot capture")
     width_px, height_px = _png_dimensions(output)
     expected_raster = metadata.get("target_raster_px")
     if expected_raster and (width_px, height_px) != tuple(expected_raster):
@@ -61,6 +184,9 @@ def _screenshot(page: Page, output: Path, metadata: dict, records: list[dict]) -
         "sha256": hashlib.sha256(output.read_bytes()).hexdigest(),
         "png_width_px": width_px,
         "png_height_px": height_px,
+        "source_file_manifest_sha256_before": source_manifest_sha256_before,
+        "source_file_manifest_sha256_after": source_manifest_sha256_after,
+        "source_file_manifest_binding_verified": True,
     }
     records.append(entry)
 
@@ -80,52 +206,657 @@ def _fixture_overlay(page: Page) -> None:
     )
 
 
+class _RequestCorrelator:
+    def __init__(self, report: dict):
+        self.report = report
+        self._records_by_object: dict[int, dict] = {}
+        self._records_by_id: dict[str, dict] = {}
+        self._instrumented_contexts: set[str] = set()
+        self._sequence = 0
+
+    @staticmethod
+    def _key(request) -> int:
+        implementation = getattr(request, "_impl_obj", None)
+        return id(implementation if implementation is not None else request)
+
+    def get(self, request) -> dict | None:
+        return self._records_by_object.get(self._key(request))
+
+    def by_id(self, request_id: str | None) -> dict | None:
+        return self._records_by_id.get(request_id) if request_id else None
+
+    def record(self, request, context_id: str) -> dict:
+        key = self._key(request)
+        existing = self._records_by_object.get(key)
+        if existing is not None:
+            return existing
+        parsed = urlsplit(request.url)
+        host = parsed.hostname or ""
+        if parsed.port is not None:
+            host = f"{host}:{parsed.port}"
+        safe_url = f"{parsed.scheme}://{host}{parsed.path}"
+        self._sequence += 1
+        request_id = f"{self.report['run_id']}-r{self._sequence:06d}"
+        record = {
+            "request_id": request_id,
+            "context_id": context_id,
+            "method": request.method,
+            "url": safe_url,
+            "path": parsed.path,
+            "request_started_phase": self.report.get("active_phase", "unknown"),
+            "request_started_at_utc": datetime.now(UTC).isoformat(),
+            "request_started_monotonic": time.monotonic(),
+            "response_status": None,
+            "response_phase": None,
+            "request_finished_phase": None,
+            "request_failed_phase": None,
+        }
+        self._records_by_object[key] = record
+        self._records_by_id[request_id] = record
+        self.report["requests"].append(record)
+        if (
+            self.report.get("expect_consent_rejection") is True
+            and self.report.get("expected_consent_request_id") is None
+            and record["method"] == "POST"
+            and record["path"] == "/api/consent"
+        ):
+            self.report["expected_consent_request_id"] = request_id
+        return record
+
+
+def _run_delayed_consent_rejection(
+    *,
+    page: Page,
+    dashboard: LocalDashboard,
+    source: str,
+    initially_enabled: bool,
+    settings_file: Path,
+    valid_settings_bytes: bytes,
+    invalid_settings_bytes: bytes,
+    response_gate: dict,
+    fixture_lock,
+    call_counts: dict[str, int],
+    probe_counts: dict[str, int],
+    probe_thread_counts: dict[str, dict[str, int]],
+    report: dict,
+    correlator: _RequestCorrelator,
+    context_id: str,
+    output_dir: Path,
+    screenshots: list[dict],
+    mark_phase,
+) -> dict:
+    checkbox = page.locator(f'input[data-source="{source}"]')
+    consent_key = {
+        "claude": "claude_cli_enabled",
+        "codex": "codex_cli_enabled",
+        "antigravity_cli": "antigravity_cli_usage_enabled",
+        "antigravity": "antigravity_enabled",
+        "claude_history": "claude_cli_usage_enabled",
+        "codex_history": "codex_cli_usage_enabled",
+    }[source]
+    worker = dashboard.service.workers[source]
+    initial_snapshot = dashboard.service.get_snapshot()
+    initial_runtime_consent = bool(initial_snapshot["sources"][source]["consent"])
+    initial_worker_enabled = bool(worker.enabled)
+    initial_generation = worker.current_generation()
+    with fixture_lock:
+        initial_reader_counts = dict(call_counts)
+        initial_identity_counts = dict(probe_counts)
+        initial_probe_thread_counts = {
+            name: dict(counts) for name, counts in probe_thread_counts.items()
+        }
+    assert initial_runtime_consent is initially_enabled
+    assert bool(dashboard.service.settings[consent_key]) is initially_enabled
+    assert initial_worker_enabled is initially_enabled
+    assert checkbox.is_checked() is initially_enabled
+
+    settings_file.write_bytes(invalid_settings_bytes)
+    response_gate["entered"].clear()
+    response_gate["release"].clear()
+    response_gate["hold"] = True
+    report["expect_consent_rejection"] = True
+    report["expected_consent_request_id"] = None
+    race_id = "opt-out" if initially_enabled else "opt-in"
+
+    try:
+        page.evaluate(
+            """() => {
+              if (!window.__nmConsentRace) {
+                const originalFetch = window.fetch.bind(window);
+                window.__nmConsentRace = {post: null, snapshots: []};
+                window.fetch = async (input, init = {}) => {
+                  const url = new URL(
+                    typeof input === 'string' ? input : input.url,
+                    window.location.href
+                  );
+                  const method = String(
+                    init.method || (input instanceof Request ? input.method : 'GET')
+                  ).toUpperCase();
+                  const startedAt = performance.now();
+                  const state = window.__nmConsentRace;
+                  if (method === 'POST' && url.pathname === '/api/consent') {
+                    let payload = {};
+                    try { payload = JSON.parse(init.body || '{}'); } catch {}
+                    state.post = {
+                      startedAt,
+                      completedAt: null,
+                      status: null,
+                      source: payload.source,
+                      enabled: payload.enabled
+                    };
+                  }
+                  const response = await originalFetch(input, init);
+                  const completedAt = performance.now();
+                  if (method === 'GET' && url.pathname === '/api/snapshot') {
+                    const data = await response.clone().json();
+                    state.snapshots.push({
+                      startedAt,
+                      completedAt,
+                      status: response.status,
+                      consent: data.sources?.claude?.consent
+                    });
+                  }
+                  if (method === 'POST' && url.pathname === '/api/consent' && state.post) {
+                    state.post.status = response.status;
+                    state.post.completedAt = completedAt;
+                  }
+                  return response;
+                };
+              }
+              window.__nmConsentRace.post = null;
+              window.__nmConsentRace.snapshots = [];
+            }"""
+        )
+
+        def expected_response(response) -> bool:
+            record = correlator.get(response.request)
+            return (
+                record is not None
+                and record["request_id"] == report.get("expected_consent_request_id")
+                and record["method"] == "POST"
+                and record["path"] == "/api/consent"
+                and response.status == 500
+            )
+
+        def expected_finished(request) -> bool:
+            record = correlator.get(request)
+            return (
+                record is not None
+                and record["request_id"] == report.get("expected_consent_request_id")
+                and record["response_status"] == 500
+            )
+
+        mark_phase(f"consent_{race_id}_rejection_armed")
+        with page.expect_response(expected_response, timeout=15_000) as rejection_info:
+            with page.expect_event(
+                "requestfinished", predicate=expected_finished, timeout=15_000
+            ) as finished_info:
+                checkbox.click(timeout=3_000)
+                clicked_value = checkbox.is_checked()
+                assert clicked_value is not initially_enabled
+                try:
+                    page.wait_for_function(
+                        """({source, initiallyEnabled}) => {
+                          const race = window.__nmConsentRace;
+                          const post = race && race.post;
+                          const authoritativeSnapshot = post && race.snapshots.some(item =>
+                            item.status === 200 && item.startedAt > post.startedAt &&
+                            item.completedAt > post.startedAt &&
+                            item.consent === initiallyEnabled
+                          );
+                          const checkbox = document.querySelector(
+                            `input[data-source="${source}"]`
+                          );
+                          return post && post.source === source &&
+                            post.enabled === !initiallyEnabled &&
+                            post.completedAt === null &&
+                            performance.now() - post.startedAt >= 3200 &&
+                            authoritativeSnapshot && checkbox &&
+                            checkbox.checked === initiallyEnabled;
+                        }""",
+                        arg={"source": source, "initiallyEnabled": initially_enabled},
+                        timeout=12_000,
+                    )
+                except PlaywrightTimeoutError:
+                    report["consent_poll_wait_diagnostic"] = page.evaluate(
+                        """source => {
+                          const race = window.__nmConsentRace;
+                          const checkbox = document.querySelector(
+                            `input[data-source="${source}"]`
+                          );
+                          return {
+                            post: race?.post ?? null,
+                            snapshots: race?.snapshots ?? [],
+                            checkboxExists: Boolean(checkbox),
+                            checkboxChecked: checkbox?.checked ?? null
+                          };
+                        }""",
+                        source,
+                    )
+                    report["consent_failure_gate_entered"] = response_gate["entered"].is_set()
+                    raise
+                assert response_gate["entered"].is_set()
+                pending_state = page.evaluate(
+                    """() => {
+                      const race = window.__nmConsentRace;
+                      const post = race.post;
+                      return {
+                        post,
+                        pendingSnapshots: race.snapshots.filter(item =>
+                          item.status === 200 && item.startedAt > post.startedAt &&
+                          item.completedAt > post.startedAt
+                        )
+                      };
+                    }"""
+                )
+                assert pending_state["post"]["completedAt"] is None
+                assert pending_state["post"]["enabled"] is (not initially_enabled)
+                assert pending_state["pendingSnapshots"]
+                assert pending_state["pendingSnapshots"][-1]["consent"] is initially_enabled
+                assert checkbox.is_checked() is initially_enabled
+                mark_phase(f"consent_{race_id}_poll_observed_pending")
+                response_gate["hold"] = False
+                response_gate["release"].set()
+        response = rejection_info.value
+        finished_request = finished_info.value
+        request_record = correlator.get(finished_request)
+        assert request_record is not None
+        assert request_record["request_id"] == report["expected_consent_request_id"]
+        assert request_record["response_status"] == 500
+        assert request_record["response_body_complete"] is True
+        request_payload = json.loads(finished_request.post_data or "{}")
+        assert request_payload == {"source": source, "enabled": not initially_enabled}
+        body = response.body()
+        assert body == b"operation failed"
+        assert response.status == 500
+
+        rejection_record = next(
+            item
+            for item in report["expected_api_rejections"]
+            if item["request_id"] == request_record["request_id"]
+        )
+        rejection_record["request_finished"] = True
+        rejection_record["generic_body_verified"] = True
+        rejection_record["body_bytes"] = len(body)
+        rejection_record["body_sha256"] = hashlib.sha256(body).hexdigest()
+        rejection_record["request_payload"] = request_payload
+        rejection_record["delayed_poll_observed"] = True
+
+        race_state = page.evaluate(
+            """() => ({
+              post: window.__nmConsentRace.post,
+              snapshots: window.__nmConsentRace.snapshots
+            })"""
+        )
+        delay_ms = race_state["post"]["completedAt"] - race_state["post"]["startedAt"]
+        snapshots_during_request = [
+            item
+            for item in race_state["snapshots"]
+            if item["startedAt"] > race_state["post"]["startedAt"]
+            and item["completedAt"] < race_state["post"]["completedAt"]
+        ]
+        assert delay_ms >= 3200
+        assert snapshots_during_request
+        assert race_state["post"]["status"] == 500
+        assert race_state["post"]["source"] == source
+        assert race_state["post"]["enabled"] is (not initially_enabled)
+        page.locator("#notice").get_by_text("Não foi possível salvar autorização.").wait_for(
+            timeout=3_000
+        )
+        assert checkbox.is_checked() is initially_enabled
+        assert not checkbox.is_disabled()
+
+        api_consent = page.evaluate(
+            """async source => {
+              const response = await fetch('/api/snapshot', {
+                headers: {Accept: 'application/json'}, credentials: 'same-origin'
+              });
+              return (await response.json()).sources[source].consent;
+            }""",
+            source,
+        )
+        final_snapshot = dashboard.service.get_snapshot()
+        final_runtime_consent = bool(final_snapshot["sources"][source]["consent"])
+        final_worker_enabled = bool(worker.enabled)
+        final_generation = worker.current_generation()
+        with fixture_lock:
+            final_reader_counts = dict(call_counts)
+            final_identity_counts = dict(probe_counts)
+            final_probe_thread_counts = {
+                name: dict(counts) for name, counts in probe_thread_counts.items()
+            }
+        assert api_consent is initially_enabled
+        assert final_runtime_consent is initially_enabled
+        assert bool(dashboard.service.settings[consent_key]) is initially_enabled
+        assert final_worker_enabled is initial_worker_enabled
+        assert final_generation == initial_generation
+        assert final_reader_counts == initial_reader_counts
+        unexpected_identity_probe_deltas = {
+            name: {
+                thread: count - initial_probe_thread_counts[name].get(thread, 0)
+                for thread, count in final_probe_thread_counts[name].items()
+                if thread != "neuralmeter-identity"
+                and count > initial_probe_thread_counts[name].get(thread, 0)
+            }
+            for name in final_probe_thread_counts
+        }
+        assert not any(unexpected_identity_probe_deltas.values())
+        assert settings_file.read_bytes() == invalid_settings_bytes
+        assert not any(
+            item["request_id"] == request_record["request_id"] for item in report["failed_requests"]
+        )
+
+        race_record = {
+            "case": race_id,
+            "context_id": context_id,
+            "source": source,
+            "initial_consent": initially_enabled,
+            "clicked_consent": not initially_enabled,
+            "final_checkbox": checkbox.is_checked(),
+            "final_api_consent": api_consent,
+            "final_runtime_consent": final_runtime_consent,
+            "settings_bytes_preserved": True,
+            "worker_enabled_before_and_after": [
+                initial_worker_enabled,
+                final_worker_enabled,
+            ],
+            "generation_before_and_after": [initial_generation, final_generation],
+            "reader_counts_before_and_after": [
+                initial_reader_counts,
+                final_reader_counts,
+            ],
+            "identity_counts_before_and_after": [
+                initial_identity_counts,
+                final_identity_counts,
+            ],
+            "identity_probe_thread_counts_before_and_after": [
+                initial_probe_thread_counts,
+                final_probe_thread_counts,
+            ],
+            "unexpected_identity_probe_thread_deltas": unexpected_identity_probe_deltas,
+            "request_id": request_record["request_id"],
+            "request_body": request_payload,
+            "http_status": response.status,
+            "request_finished": True,
+            "request_aborted": False,
+            "response_body_bytes": len(body),
+            "response_body_sha256": hashlib.sha256(body).hexdigest(),
+            "post_elapsed_ms": delay_ms,
+            "snapshot_gets_completed_while_post_pending": len(snapshots_during_request),
+            "snapshot_consent_during_post": snapshots_during_request[-1]["consent"],
+        }
+        report["consent_poll_race_cases"].append(race_record)
+        report["assertions"].append(
+            f"{race_id}: delayed HTTP 500 after snapshot poll restores confirmed consent "
+            "without provider reader activity"
+        )
+        mark_phase(f"consent_{race_id}_rollback_verified")
+        checkbox.scroll_into_view_if_needed(timeout=3_000)
+        _screenshot(
+            page,
+            output_dir / f"consent-poll-race-{race_id}.png",
+            {
+                "state": (
+                    f"synthetic {source} consent rollback after delayed HTTP 500: "
+                    f"{initially_enabled}"
+                ),
+                "theme": page.locator("html").get_attribute("data-theme"),
+                "viewport_css_px": [1440, 900],
+                "device_scale_factor": 1,
+                "css_zoom": 1,
+            },
+            screenshots,
+            reset_scroll=False,
+        )
+        return race_record
+    finally:
+        report["expect_consent_rejection"] = False
+        response_gate["hold"] = False
+        response_gate["release"].set()
+        settings_file.write_bytes(valid_settings_bytes)
+
+
 def _instrument_page(
-    page: Page, origin: str, report: dict, private_values: tuple[str, ...]
+    page: Page,
+    origin: str,
+    report: dict,
+    private_values: tuple[str, ...],
+    correlator: _RequestCorrelator,
+    context_id: str,
 ) -> None:
     def request_seen(request) -> None:
         parsed = urlsplit(request.url)
         if parsed.scheme not in {"http", "https"}:
             return
+        record = correlator.record(request, context_id)
         if f"{parsed.scheme}://{parsed.netloc}" != origin:
             report["external_requests"].append(f"{parsed.scheme}://{parsed.netloc}")
-        report["requests"].append({"method": request.method, "path": parsed.path})
+        record["request_seen_phase"] = report.get("active_phase", "unknown")
 
     def response_seen(response) -> None:
         parsed = urlsplit(response.url)
-        if parsed.scheme not in {"http", "https"} or f"{parsed.scheme}://{parsed.netloc}" != origin:
+        if parsed.scheme not in {"http", "https"}:
             return
-        report["responses"].append({"path": parsed.path, "status": response.status})
+        record = correlator.record(response.request, context_id)
+        record["response_status"] = response.status
+        record["response_phase"] = report.get("active_phase", "unknown")
+        record["response_received_at_utc"] = datetime.now(UTC).isoformat()
+        response_record = {
+            "request_id": record["request_id"],
+            "method": record["method"],
+            "url": record["url"],
+            "status": response.status,
+            "phase": record["response_phase"],
+        }
+        report["responses"].append(response_record)
+        if f"{parsed.scheme}://{parsed.netloc}" != origin:
+            return
         if response.status >= 400:
-            report["bad_responses"].append({"path": parsed.path, "status": response.status})
+            expected_consent_rejection = (
+                record["request_id"] == report.get("expected_consent_request_id")
+                and record["method"] == "POST"
+                and record["path"] == "/api/consent"
+                and response.status == 500
+            )
+            if expected_consent_rejection:
+                report["expected_api_rejections"].append(
+                    {
+                        **response_record,
+                        "request_finished": False,
+                        "generic_body_verified": False,
+                    }
+                )
+                report["expect_consent_rejection"] = False
+            else:
+                report["bad_responses"].append(response_record)
 
-    page.on("request", request_seen)
-    page.on("response", response_seen)
-    page.on("pageerror", lambda error: report["page_errors"].append(str(error)))
-    page.on(
-        "console",
-        lambda message: (
-            report["console_messages"].append({"type": message.type, "message": message.text[:240]})
-            if message.type in {"error", "warning"}
-            else None
-        ),
-    )
+    def request_finished(request) -> None:
+        record = correlator.record(request, context_id)
+        phase = report.get("active_phase", "unknown")
+        record["request_finished_phase"] = phase
+        record["request_finished_at_utc"] = datetime.now(UTC).isoformat()
+        record["response_body_complete"] = record["response_status"] is not None
+        event = {
+            "request_id": record["request_id"],
+            "method": record["method"],
+            "url": record["url"],
+            "response_status": record["response_status"],
+            "phase": phase,
+        }
+        report["request_finished_events"].append(event)
+        for rejection in report["expected_api_rejections"]:
+            if rejection["request_id"] == record["request_id"]:
+                rejection["request_finished"] = True
 
     def request_failed(request) -> None:
-        target = (
-            "expected_lifecycle_aborts"
-            if request.failure == "net::ERR_ABORTED"
-            else "failed_requests"
+        record = correlator.record(request, context_id)
+        phase = report.get("active_phase", "unknown")
+        failure = request.failure or "unknown"
+        record["request_failed_phase"] = phase
+        record["request_failed_at_utc"] = datetime.now(UTC).isoformat()
+        record["failure"] = failure
+        event = {
+            "request_id": record["request_id"],
+            "method": record["method"],
+            "url": record["url"],
+            "response_status": record["response_status"],
+            "failure": failure,
+            "request_started_phase": record["request_started_phase"],
+            "failure_phase": phase,
+        }
+        report["request_failed_events"].append(event)
+
+        if record["method"] == "POST" and record["path"] == "/api/consent":
+            report["failed_requests"].append(event)
+            return
+
+        candidate = None
+        if (
+            failure == "net::ERR_ABORTED"
+            and record["method"] == "GET"
+            and record["path"] == "/api/snapshot"
+        ):
+            context = report["owned_contexts"].get(context_id)
+            if (
+                context is not None
+                and context.get("close_started_monotonic") is not None
+                and record["request_started_monotonic"] < context["close_started_monotonic"]
+            ):
+                candidate = {
+                    **event,
+                    "resource_id": context_id,
+                    "resource_kind": "browser_context",
+                    "resource_close_phase": context["close_started_phase"],
+                    "resource_close_started_at_utc": context["close_started_at_utc"],
+                }
+            else:
+                server = report["dashboard_server_close"]
+                if (
+                    server.get("close_started_monotonic") is not None
+                    and record["request_started_monotonic"] < server["close_started_monotonic"]
+                ):
+                    candidate = {
+                        **event,
+                        "resource_id": "dashboard-server",
+                        "resource_kind": "dashboard_server",
+                        "resource_close_phase": server["close_started_phase"],
+                        "resource_close_started_at_utc": server["close_started_at_utc"],
+                    }
+        if candidate is None:
+            report["failed_requests"].append(event)
+        else:
+            report["lifecycle_abort_candidates"].append(candidate)
+
+    def console_message_seen(message) -> None:
+        if message.type not in {"error", "warning"}:
+            return
+        expected_consent_error = (
+            "Failed to load resource: the server responded with a status of 500 "
+            "(Internal Server Error)"
         )
-        report[target].append(
+        expected_id = report.get("expected_consent_request_id")
+        if message.type == "error" and message.text == expected_consent_error and expected_id:
+            report["expected_console_candidates"].append(
+                {
+                    "request_id": expected_id,
+                    "type": message.type,
+                    "message": message.text[:240],
+                    "phase": report.get("active_phase", "unknown"),
+                }
+            )
+            return
+        report["console_messages"].append(
             {
-                "path": urlsplit(request.url).path,
-                "failure": request.failure or "unknown",
-                "navigation": request.is_navigation_request(),
+                "type": message.type,
+                "message": message.text[:240],
+                "phase": report.get("active_phase", "unknown"),
             }
         )
 
-    page.on("requestfailed", request_failed)
+    if context_id not in correlator._instrumented_contexts:
+        context = page.context
+        context.on("request", request_seen)
+        context.on("response", response_seen)
+        context.on("requestfinished", request_finished)
+        context.on("requestfailed", request_failed)
+        correlator._instrumented_contexts.add(context_id)
+    page.on("pageerror", lambda error: report["page_errors"].append(str(error)))
+    page.on("console", console_message_seen)
+
+
+def _start_context_close(report: dict, context_id: str, phase: str) -> None:
+    state = report["owned_contexts"][context_id]
+    state["close_started_phase"] = phase
+    state["close_started_at_utc"] = datetime.now(UTC).isoformat()
+    state["close_started_monotonic"] = time.monotonic()
+
+
+def _finish_context_close(report: dict, context_id: str, succeeded: bool) -> None:
+    state = report["owned_contexts"][context_id]
+    state["close_call_succeeded"] = succeeded
+    state["close_completed_phase"] = report.get("active_phase", "unknown")
+    state["close_completed_at_utc"] = datetime.now(UTC).isoformat()
+
+
+def _context_closed(report: dict, context_id: str) -> None:
+    state = report["owned_contexts"][context_id]
+    state["closed_event"] = True
+    state["closed_event_phase"] = report.get("active_phase", "unknown")
+    state["closed_event_at_utc"] = datetime.now(UTC).isoformat()
+    if context_id == report.get("main_context_id"):
+        report["browser_context_closed"] = True
+
+
+def _finalize_lifecycle_abort_candidates(report: dict) -> None:
+    for candidate in report["lifecycle_abort_candidates"]:
+        if candidate.get("cleanup_proven") is not None:
+            continue
+        if candidate["resource_kind"] == "browser_context":
+            resource = report["owned_contexts"].get(candidate["resource_id"], {})
+            proven = (
+                resource.get("close_call_succeeded") is True
+                and resource.get("closed_event") is True
+            )
+        else:
+            server = report["dashboard_server_close"]
+            proven = (
+                server.get("close_call_succeeded") is True
+                and report.get("dashboard_server_joined") is True
+            )
+        candidate["cleanup_proven"] = proven
+        if proven:
+            candidate["resource_close_completed_phase"] = (
+                resource.get("close_completed_phase")
+                if candidate["resource_kind"] == "browser_context"
+                else server.get("close_completed_phase")
+            )
+            report["expected_lifecycle_aborts"].append(candidate)
+        else:
+            report["failed_requests"].append(
+                {**candidate, "failure_classification": "owned_cleanup_not_proven"}
+            )
+
+
+def _finalize_expected_console_candidates(report: dict) -> None:
+    complete_rejection_ids = {
+        rejection["request_id"]
+        for rejection in report["expected_api_rejections"]
+        if rejection.get("status") == 500
+        and rejection.get("request_finished") is True
+        and rejection.get("generic_body_verified") is True
+    }
+    for candidate in report["expected_console_candidates"]:
+        if candidate["request_id"] in complete_rejection_ids:
+            report["expected_console_rejections"].append(candidate)
+        else:
+            report["console_messages"].append(
+                {
+                    "type": candidate["type"],
+                    "message": candidate["message"],
+                    "phase": candidate["phase"],
+                    "request_id": candidate["request_id"],
+                }
+            )
 
 
 def _wait_page(page: Page, origin: str) -> None:
@@ -146,11 +877,7 @@ def _rows(page: Page) -> dict[str, list[str]]:
     result = {}
     for row in page.locator("#model-rows tr").all():
         cells = row.locator("td").all_text_contents()
-        if cells and cells[0] not in {
-            "",
-            "Nenhuma contagem com horário conhecido neste período.",
-            "Autorize Antigravity CLI para ler histórico local.",
-        }:
+        if cells and cells[0] and not cells[0].startswith(("Nenhuma contagem", "Autorize ")):
             result[cells[0]] = cells
     return result
 
@@ -195,6 +922,9 @@ def _contrast_audit(page: Page) -> dict:
 
 
 def main(argv: list[str] | None = None) -> int:
+    global SOURCE_MANIFEST_PATH, SOURCE_MANIFEST_SHA256
+    if os.name == "nt" and hasattr(signal, "SIGBREAK"):
+        signal.signal(signal.SIGBREAK, _raise_on_console_break)
     parser = argparse.ArgumentParser()
     parser.add_argument("--artifact-dir", type=Path, default=None)
     args = parser.parse_args(argv)
@@ -205,6 +935,7 @@ def main(argv: list[str] | None = None) -> int:
     output_dir.mkdir(parents=True, exist_ok=False)
     screenshots: list[dict] = []
     report = {
+        "run_id": uuid.uuid4().hex,
         "created_at_utc": datetime.now(UTC).isoformat(),
         "fixture_mode": ("synthetic temp settings/transcript; no provider or user-profile access"),
         "browser_profile": "ephemeral Playwright context; not personal Chrome profile",
@@ -215,21 +946,126 @@ def main(argv: list[str] | None = None) -> int:
         "screenshots": screenshots,
         "requests": [],
         "responses": [],
+        "request_finished_events": [],
+        "request_failed_events": [],
+        "phase_transitions": [],
+        "active_phase": None,
         "bad_responses": [],
+        "expected_api_rejections": [],
+        "consent_poll_race_cases": [],
+        "expected_console_rejections": [],
+        "expected_console_candidates": [],
+        "expect_consent_rejection": False,
+        "expected_consent_request_id": None,
         "external_requests": [],
         "failed_requests": [],
         "expected_lifecycle_aborts": [],
+        "lifecycle_abort_candidates": [],
         "page_errors": [],
         "console_messages": [],
         "privacy_leaks": [],
         "assertions": [],
+        "browser_process_pid": None,
+        "browser_process_exit_code": None,
+        "browser_process_joined": False,
+        "playwright_driver_pid": None,
+        "playwright_driver_exit_code": None,
+        "playwright_driver_joined": False,
+        "browser_context_closed": False,
+        "browser_disconnected": False,
+        "browser_context_close_call_succeeded": False,
+        "browser_close_call_succeeded": False,
+        "playwright_manager_stopped": False,
+        "matrix_contexts_created": 0,
+        "matrix_contexts_closed": 0,
+        "matrix_context_close_errors": [],
+        "main_context_id": None,
+        "owned_contexts": {},
+        "dashboard_server_close": {
+            "close_started_phase": None,
+            "close_started_at_utc": None,
+            "close_started_monotonic": None,
+            "close_call_succeeded": False,
+        },
+        "dashboard_server_joined": False,
+        "dashboard_close_call_succeeded": False,
+        "owned_workers_joined": False,
+        "identity_monitor_joined": False,
     }
     manifest_path = output_dir / "preview-manifest.json"
+    progress_path = output_dir / "e2e-progress.json"
+    manifest_value = os.environ.get("NEURALMETER_SOURCE_SNAPSHOT_PATH")
+    manifest_hash = os.environ.get("NEURALMETER_SOURCE_SNAPSHOT_SHA256")
+    try:
+        if not manifest_value or not manifest_hash:
+            raise AssertionError("source snapshot manifest path and SHA-256 are required")
+        SOURCE_MANIFEST_PATH = Path(manifest_value).resolve(strict=True)
+        SOURCE_MANIFEST_SHA256 = manifest_hash.casefold()
+        pre_snapshot = _verify_source_snapshot()
+        report.update(
+            source_file_manifest_path=pre_snapshot["manifest_path"],
+            source_file_manifest_sha256=pre_snapshot["manifest_sha256"],
+            source_file_manifest_file_count=pre_snapshot["file_count"],
+            source_file_manifest_verified_before_e2e=True,
+            source_snapshot_pre_e2e=pre_snapshot,
+        )
+        SCREENSHOT_CONTEXT.update(
+            {
+                "source_file_manifest_path": pre_snapshot["manifest_path"],
+                "source_file_manifest_sha256": pre_snapshot["manifest_sha256"],
+                "source_file_manifest_verified_before_e2e": True,
+            }
+        )
+    except (AssertionError, AttributeError, OSError, TypeError, ValueError) as exc:
+        report.update(
+            status="FAIL",
+            phase="source_snapshot_validation",
+            source_file_manifest_path=manifest_value,
+            source_file_manifest_sha256=manifest_hash,
+            source_file_manifest_error=repr(exc),
+        )
+        manifest_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+        print(f"Browser E2E: FAIL | source snapshot binding invalid | {repr(exc)}")
+        return 2
+
+    def mark_phase(phase: str) -> None:
+        now = datetime.now(UTC).isoformat()
+        current_transition = (
+            report["phase_transitions"][-1] if report["phase_transitions"] else None
+        )
+        if current_transition is not None and current_transition["ended_at_utc"] is None:
+            current_transition["ended_at_utc"] = now
+        report["phase_transitions"].append(
+            {"phase": phase, "started_at_utc": now, "ended_at_utc": None}
+        )
+        report["active_phase"] = phase
+        if phase.endswith(("_cleanup_started", "_cleanup_complete")):
+            report.setdefault("phase_before_cleanup", report.get("phase"))
+            report["cleanup_phase"] = phase
+        else:
+            report["phase"] = phase
+        progress = {
+            "phase": report.get("phase"),
+            "phase_before_cleanup": report.get("phase_before_cleanup"),
+            "cleanup_phase": report.get("cleanup_phase"),
+            "active_phase": phase,
+            "updated_at_utc": now,
+            "assertion_count": len(report["assertions"]),
+            "screenshot_count": len(screenshots),
+            "request_count": len(report["requests"]),
+        }
+        try:
+            progress_path.write_text(json.dumps(progress, indent=2) + "\n", encoding="utf-8")
+        except OSError as exc:
+            report["progress_write_error"] = repr(exc)
+
+    mark_phase("initializing")
 
     def preserve_partial_manifest() -> None:
         if manifest_path.exists():
             return
         report.setdefault("status", "INCOMPLETE")
+        report.setdefault("phase", "unknown")
         report["screenshot_count"] = len(screenshots)
         report["network_external_count"] = len(report["external_requests"])
         report["expected_lifecycle_abort_count"] = len(report["expected_lifecycle_aborts"])
@@ -256,9 +1092,24 @@ def main(argv: list[str] | None = None) -> int:
     atexit.register(preserve_partial_manifest)
     original_readers = _SourceService.__dict__["_readers"]
     original_identity_readers = _SourceService.__dict__["_identity_readers"]
+    browser = None
+    context = None
+    matrix_contexts = []
+    correlator = None
+    main_context_id = None
+    playwright_manager = None
+    browser_process_handle = None
+    driver_process_handle = None
     fixture_lock = threading.RLock()
-    call_counts = {"claude": 0, "codex": 0, "antigravity_cli": 0}
+    call_counts = {
+        "claude": 0,
+        "codex": 0,
+        "antigravity_cli": 0,
+        "claude_history": 0,
+        "codex_history": 0,
+    }
     probe_counts = {"claude": 0, "codex": 0}
+    probe_thread_counts: dict[str, dict[str, int]] = {"claude": {}, "codex": {}}
     fixture_clock = [time.monotonic()]
     dashboard_ref = [None]
     identities = {"claude": "a" * 64, "codex": "c" * 64}
@@ -268,7 +1119,17 @@ def main(argv: list[str] | None = None) -> int:
         source: {"next": False, "entered": threading.Event(), "release": threading.Event()}
         for source in call_counts
     }
-    private_values = (PRIVATE_FIXTURE, "synthetic-private-tool-args-sentinel")
+    consent_failure_gate = {
+        "hold": False,
+        "entered": threading.Event(),
+        "release": threading.Event(),
+    }
+    original_service_set_consent = None
+    private_values = (
+        PRIVATE_FIXTURE,
+        "synthetic-private-tool-args-sentinel",
+        "synthetic-private-path",
+    )
 
     with TemporaryDirectory(prefix="neuralmeter-browser-B-") as temporary:
         root = Path(temporary)
@@ -281,11 +1142,15 @@ def main(argv: list[str] | None = None) -> int:
                     "claude_cli_enabled": False,
                     "codex_cli_enabled": False,
                     "antigravity_cli_usage_enabled": False,
+                    "claude_cli_usage_enabled": False,
+                    "codex_cli_usage_enabled": False,
                 }
             ),
             encoding="utf-8",
         )
         history_root = root / "synthetic-antigravity-history"
+        claude_history_root = root / "synthetic-claude-history" / "projects"
+        codex_history_root = root / "synthetic-codex-history" / "sessions"
         history_file = (
             history_root / "session-001" / ".system_generated" / "logs" / "transcript.jsonl"
         )
@@ -325,6 +1190,134 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         write_history("A")
+        now = datetime.now(UTC)
+        claude_history_file = claude_history_root / "project-a" / "session-a.jsonl"
+        claude_history_file.parent.mkdir(parents=True, exist_ok=True)
+        claude_history_file.write_text(
+            json.dumps(
+                {
+                    "type": "assistant",
+                    "uuid": "synthetic-claude-row",
+                    "requestId": "synthetic-claude-request",
+                    "timestamp": now.isoformat(),
+                    "message": {
+                        "id": "synthetic-claude-message",
+                        "model": "claude-sonnet-4-5",
+                        "usage": {
+                            "input_tokens": 12,
+                            "output_tokens": 7,
+                            "cache_read_input_tokens": 3,
+                            "cache_creation_input_tokens": 2,
+                        },
+                        "content": PRIVATE_FIXTURE,
+                    },
+                    "toolUseResult": {"text": "synthetic-private-tool-args-sentinel"},
+                },
+                ensure_ascii=False,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        codex_history_file = (
+            codex_history_root / now.strftime("%Y/%m/%d") / "rollout-synthetic.jsonl"
+        )
+        codex_history_file.parent.mkdir(parents=True, exist_ok=True)
+        codex_history_rows = [
+            {
+                "type": "session_meta",
+                "timestamp": now.isoformat(),
+                "payload": {"id": "synthetic-codex-session", "cwd": "synthetic-private-path"},
+            },
+            {
+                "type": "turn_context",
+                "timestamp": now.isoformat(),
+                "payload": {"model": "gpt-6.1-sol", "cwd": "synthetic-private-path"},
+            },
+            {
+                "type": "event_msg",
+                "timestamp": now.isoformat(),
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "total_token_usage": {
+                            "input_tokens": 20,
+                            "cached_input_tokens": 5,
+                            "output_tokens": 8,
+                            "reasoning_output_tokens": 2,
+                            "total_tokens": 28,
+                        },
+                        "last_token_usage": {
+                            "input_tokens": 900,
+                            "cached_input_tokens": 900,
+                            "output_tokens": 900,
+                            "reasoning_output_tokens": 900,
+                        },
+                    },
+                },
+                "content": PRIVATE_FIXTURE,
+            },
+        ]
+        codex_history_file.write_text(
+            "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in codex_history_rows),
+            encoding="utf-8",
+        )
+        codex_fixture_dir = codex_history_file.parent
+
+        def write_codex_copy(path, session_id, model, timestamp, input_tokens, output_tokens):
+            usage = {
+                "input_tokens": input_tokens,
+                "cached_input_tokens": 0,
+                "output_tokens": output_tokens,
+                "reasoning_output_tokens": 0,
+                "total_tokens": input_tokens + output_tokens,
+            }
+            rows = [
+                {
+                    "type": "session_meta",
+                    "timestamp": timestamp.isoformat(),
+                    "payload": {"id": session_id},
+                },
+                {
+                    "type": "turn_context",
+                    "timestamp": timestamp.isoformat(),
+                    "payload": {"model": model},
+                },
+                {
+                    "type": "event_msg",
+                    "timestamp": timestamp.isoformat(),
+                    "payload": {"type": "token_count", "info": {"total_token_usage": usage}},
+                },
+            ]
+            path.write_text(
+                "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows),
+                encoding="utf-8",
+            )
+
+        write_codex_copy(
+            codex_fixture_dir / "rollout-conflict-a.jsonl",
+            "synthetic-conflict-session",
+            "gpt-6.1-sol",
+            now,
+            40,
+            12,
+        )
+        write_codex_copy(
+            codex_fixture_dir / "rollout-conflict-b.jsonl",
+            "synthetic-conflict-session",
+            "gpt-5.1",
+            now - timedelta(days=8),
+            90,
+            9,
+        )
+        write_codex_copy(
+            codex_fixture_dir / "rollout-unknown-independent.jsonl",
+            "synthetic-independent-session",
+            "synthetic-nonpublic-model",
+            now,
+            7,
+            3,
+        )
+        mark_phase("synthetic_fixtures_ready")
 
         def maybe_block(source: str, result):
             barrier = barriers[source]
@@ -403,13 +1396,50 @@ def main(argv: list[str] | None = None) -> int:
             )
             return maybe_block("antigravity_cli", result)
 
+        def claude_history_reader(cancel_event):
+            with fixture_lock:
+                call_counts["claude_history"] += 1
+            result = read_claude_history(
+                consent_granted=True,
+                roots=(claude_history_root,),
+                cancel_event=cancel_event,
+                max_seconds=2,
+                now=datetime.now(UTC),
+                timezone=UTC,
+            )
+            return maybe_block("claude_history", result)
+
+        def codex_history_reader(cancel_event):
+            with fixture_lock:
+                call_counts["codex_history"] += 1
+            result = read_codex_history(
+                consent_granted=True,
+                roots=(codex_history_root,),
+                cancel_event=cancel_event,
+                max_seconds=2,
+                now=datetime.now(UTC),
+                timezone=UTC,
+            )
+            return maybe_block("codex_history", result)
+
         def fake_readers():
-            return {"claude": claude_reader, "codex": codex_reader, "antigravity_cli": agy_reader}
+            return {
+                "claude": claude_reader,
+                "codex": codex_reader,
+                "antigravity_cli": agy_reader,
+                "claude_history": claude_history_reader,
+                "codex_history": codex_history_reader,
+                "antigravity": lambda _cancel_event: None,
+            }
 
         def fake_identity_readers():
             def probe(source):
                 with fixture_lock:
                     probe_counts[source] += 1
+                    thread = threading.current_thread().name
+                    probe_thread_counts[source][thread] = (
+                        probe_thread_counts[source].get(thread, 0) + 1
+                    )
                     return identities[source]
 
             return {"claude": lambda: probe("claude"), "codex": lambda: probe("codex")}
@@ -418,6 +1448,19 @@ def main(argv: list[str] | None = None) -> int:
         _SourceService._identity_readers = staticmethod(fake_identity_readers)
         dashboard = LocalDashboard(port=0, data_dir=data_dir)
         dashboard_ref[0] = dashboard
+        original_service_set_consent = dashboard.service.set_consent
+
+        def held_consent_failure(source: str, enabled: bool) -> None:
+            try:
+                return original_service_set_consent(source, enabled)
+            except OSError:
+                if consent_failure_gate["hold"]:
+                    consent_failure_gate["entered"].set()
+                    if not consent_failure_gate["release"].wait(15):
+                        raise TimeoutError("synthetic consent failure gate timed out") from None
+                raise
+
+        dashboard.service.set_consent = held_consent_failure
         dashboard.service.monotonic = lambda: fixture_clock[0]
         for worker in dashboard.service.workers.values():
             worker.monotonic = lambda: fixture_clock[0]
@@ -430,6 +1473,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
 
         dashboard.start(open_browser=False)
+        mark_phase("dashboard_started")
         report["origin"] = dashboard.url.rstrip("/")
         report["base_commit"] = subprocess.check_output(
             ["git", "rev-parse", "HEAD"], text=True
@@ -439,10 +1483,12 @@ def main(argv: list[str] | None = None) -> int:
                 "source_base": report["base_commit"],
                 "fixture_mode": report["fixture_mode"],
                 "browser": "Chrome headless",
-                "source_file_manifest_sha256": os.environ.get("NEURALMETER_SOURCE_SNAPSHOT_SHA256"),
+                "e2e_run_id": report["run_id"],
+                "source_file_manifest_sha256": SOURCE_MANIFEST_SHA256,
+                "source_file_manifest_path": str(SOURCE_MANIFEST_PATH),
+                "source_file_manifest_verified_before_e2e": True,
             }
         )
-        report["source_file_manifest_sha256"] = SCREENSHOT_CONTEXT["source_file_manifest_sha256"]
         report["fixture_paths"] = {
             "settings": str((data_dir / "settings.json").resolve()),
             "antigravity_transcript": str(history_file.resolve()),
@@ -451,23 +1497,71 @@ def main(argv: list[str] | None = None) -> int:
         report["fixture_transcript_is_temporary"] = str(history_file).startswith(str(root))
 
         try:
-            with sync_playwright() as playwright:
+            playwright_manager = sync_playwright()
+            try:
+                playwright = playwright_manager.start()
+                mark_phase("playwright_started")
+                driver_process = playwright_manager._client._transport._proc
+                report["playwright_driver_pid"] = driver_process.pid
+                driver_process_handle = _open_process_wait_handle(driver_process.pid)
                 browser = playwright.chromium.launch(channel="chrome", headless=True)
                 report["browser"] = "Chrome headless"
                 report["browser_version"] = browser.version
+                browser.on("disconnected", lambda: report.__setitem__("browser_disconnected", True))
+                browser_processes = browser.new_browser_cdp_session().send(
+                    "SystemInfo.getProcessInfo"
+                )["processInfo"]
+                report["browser_process_pid"] = next(
+                    item["id"] for item in browser_processes if item["type"] == "browser"
+                )
+                browser_process_handle = _open_process_wait_handle(report["browser_process_pid"])
                 context = browser.new_context(
                     viewport={"width": 1440, "height": 900}, device_scale_factor=1
                 )
+                main_context_id = f"{report['run_id']}-ctx-main"
+                report["main_context_id"] = main_context_id
+                report["owned_contexts"][main_context_id] = {
+                    "role": "main",
+                    "close_started_phase": None,
+                    "close_started_at_utc": None,
+                    "close_started_monotonic": None,
+                    "close_call_succeeded": False,
+                    "closed_event": False,
+                }
+                correlator = _RequestCorrelator(report)
+                context.set_default_timeout(15_000)
+                context.set_default_navigation_timeout(15_000)
+                context.on(
+                    "close",
+                    lambda *_args, context_id=main_context_id: _context_closed(report, context_id),
+                )
                 page = context.new_page()
-                _instrument_page(page, report["origin"], report, private_values)
+                _instrument_page(
+                    page,
+                    report["origin"],
+                    report,
+                    private_values,
+                    correlator,
+                    main_context_id,
+                )
                 _wait_page(page, dashboard.url)
                 _fixture_overlay(page)
-                assert call_counts == {"claude": 0, "codex": 0, "antigravity_cli": 0}
+                mark_phase("initial_dashboard_ready")
+                assert call_counts == dict.fromkeys(call_counts, 0)
                 assert probe_counts == {"claude": 0, "codex": 0}
                 assert "0%" not in page.locator("body").inner_text()
-                assert page.locator("#source-cards article").count() == 3
+                initial_sources = page.evaluate(
+                    """async () => (await (await fetch('/api/snapshot',
+                      {credentials: 'same-origin'})).json()).sources"""
+                )
+                assert set(initial_sources) == set(SOURCE_LABELS) | {
+                    "claude_history",
+                    "codex_history",
+                }
+                _assert_source_cards(page)
                 report["assertions"].append(
-                    "opt-in off: no reader/probe; unknown values never 0%; all 3 sources visible"
+                    "opt-in off: no reader/probe; unknown never 0%; source IDs claude, codex, "
+                    "antigravity_cli and antigravity map to 3 CLI cards plus experimental IDE"
                 )
                 with page.expect_response(
                     lambda response: response.url.endswith("/api/refresh"), timeout=5000
@@ -480,10 +1574,45 @@ def main(argv: list[str] | None = None) -> int:
                 page.locator("#notice").get_by_text(
                     "Nenhuma fonte autorizada para atualizar."
                 ).wait_for(timeout=3000)
-                assert call_counts == {"claude": 0, "codex": 0, "antigravity_cli": 0}
+                assert call_counts == dict.fromkeys(call_counts, 0)
                 report["assertions"].append(
                     "refresh refusal distinguishes missing opt-in in API and UI without source I/O"
                 )
+
+                page.reload(wait_until="domcontentloaded")
+                page.locator('#source-cards[aria-busy="false"]').wait_for(timeout=6000)
+                checkbox = page.get_by_label("Permitir consulta de quota oficial: Claude Code")
+                assert not checkbox.is_checked()
+                settings_file = data_dir / "settings.json"
+                valid_settings_bytes = settings_file.read_bytes()
+                invalid_optin_settings_bytes = (
+                    b'{"unrelated_legacy_setting":"preserve-me",'
+                    b'"claude_cli_enabled":false,"codex_cli_enabled":false,'
+                    b'"antigravity_cli_usage_enabled":false,'
+                    b'"claude_cli_usage_enabled":false,"codex_cli_usage_enabled":false,'
+                    b'"hud_pos":"not-a-coordinate-pair"}'
+                )
+                _run_delayed_consent_rejection(
+                    page=page,
+                    dashboard=dashboard,
+                    source="claude",
+                    initially_enabled=False,
+                    settings_file=settings_file,
+                    valid_settings_bytes=valid_settings_bytes,
+                    invalid_settings_bytes=invalid_optin_settings_bytes,
+                    response_gate=consent_failure_gate,
+                    fixture_lock=fixture_lock,
+                    call_counts=call_counts,
+                    probe_counts=probe_counts,
+                    probe_thread_counts=probe_thread_counts,
+                    report=report,
+                    correlator=correlator,
+                    context_id=main_context_id,
+                    output_dir=output_dir,
+                    screenshots=screenshots,
+                    mark_phase=mark_phase,
+                )
+
                 _screenshot(
                     page,
                     output_dir / "state-unknown.png",
@@ -505,20 +1634,60 @@ def main(argv: list[str] | None = None) -> int:
                 _fixture_overlay(page)
                 assert page.locator("html").get_attribute("data-theme") == "light"
                 assert page.get_by_label("Período").input_value() == "history"
-                assert call_counts == {"claude": 0, "codex": 0, "antigravity_cli": 0}
+                assert call_counts == dict.fromkeys(call_counts, 0)
                 report["assertions"].append("theme+period survive reload without enabling readers")
                 persisted = json.loads((data_dir / "settings.json").read_text(encoding="utf-8"))
                 assert persisted["unrelated_legacy_setting"] == "preserve-me"
 
                 # Synthetic 429: repeat consent from second tab and refresh must not repoll.
-                page.get_by_label("Permitir leitura local: Claude Code").check()
+                page.get_by_label("Permitir consulta de quota oficial: Claude Code").check()
                 _wait_until(lambda: call_counts["claude"] == 1, "synthetic Claude 429")
+                assert call_counts["claude_history"] == 0
+                assert (
+                    dashboard.service.get_snapshot()["sources"]["claude_history"]["consent"]
+                    is False
+                )
                 page.locator("article[aria-label='Claude Code'] .status").filter(
                     has_text="Aguardando limite de consulta"
                 ).wait_for(timeout=4000)
                 generation_after_consent = dashboard.service.workers["claude"].current_generation()
+                valid_optout_settings_bytes = settings_file.read_bytes()
+                invalid_optout_settings = json.loads(valid_optout_settings_bytes)
+                invalid_optout_settings["hud_pos"] = "not-a-coordinate-pair"
+                invalid_optout_settings_bytes = json.dumps(
+                    invalid_optout_settings,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                _run_delayed_consent_rejection(
+                    page=page,
+                    dashboard=dashboard,
+                    source="claude",
+                    initially_enabled=True,
+                    settings_file=settings_file,
+                    valid_settings_bytes=valid_optout_settings_bytes,
+                    invalid_settings_bytes=invalid_optout_settings_bytes,
+                    response_gate=consent_failure_gate,
+                    fixture_lock=fixture_lock,
+                    call_counts=call_counts,
+                    probe_counts=probe_counts,
+                    probe_thread_counts=probe_thread_counts,
+                    report=report,
+                    correlator=correlator,
+                    context_id=main_context_id,
+                    output_dir=output_dir,
+                    screenshots=screenshots,
+                    mark_phase=mark_phase,
+                )
                 second_tab = context.new_page()
-                _instrument_page(second_tab, report["origin"], report, private_values)
+                _instrument_page(
+                    second_tab,
+                    report["origin"],
+                    report,
+                    private_values,
+                    correlator,
+                    main_context_id,
+                )
                 _wait_page(second_tab, dashboard.url)
                 csrf = second_tab.evaluate(
                     "async () => (await (await fetch('/api/bootstrap')).json()).csrf"
@@ -588,24 +1757,46 @@ def main(argv: list[str] | None = None) -> int:
                 advance_source_read_floor("claude")
                 page.get_by_role("button", name="Atualizar autorizadas").click()
                 _wait_until(lambda: call_counts["claude"] >= 3, "synthetic expired reset")
-                page.locator("article[aria-label='Claude Code'] .quota-reset").first.filter(
-                    has_text="Janela expirada"
-                ).wait_for(timeout=5000)
-                assert (
-                    page.locator(
-                        "article[aria-label='Claude Code'] .quota-line strong"
-                    ).first.inner_text()
-                    == "—"
+
+                def claude_quotas_unknown():
+                    source = dashboard.service.get_snapshot()["sources"]["claude"]
+                    return (
+                        source["status"] == "available"
+                        and len(source["quotas"]) == 2
+                        and all(item["percent"] is None for item in source["quotas"])
+                    )
+
+                _wait_until(
+                    claude_quotas_unknown,
+                    "expired or missing reset leaves quota percentages unknown",
                 )
-                assert "0%" not in page.locator("article[aria-label='Claude Code']").inner_text()
+                api_source = dashboard.service.get_snapshot()["sources"]["claude"]
+                assert api_source["quotas"][0]["expired"] is True
+                assert api_source["quotas"][1]["expired"] is False
+                claude_card = page.locator("article[aria-label='Claude Code']")
+                claude_card.locator(".status").filter(has_text="Dados disponíveis").wait_for(
+                    timeout=5000
+                )
+                _wait_until(
+                    lambda: (
+                        claude_card.locator(".quota-line strong").all_inner_texts() == ["—", "—"]
+                    ),
+                    "Dashboard reflects invalidated quota percentages",
+                )
+                assert claude_card.locator(".quota-line strong").all_inner_texts() == ["—", "—"]
+                assert "Janela expirada · verificar novamente" in claude_card.inner_text()
+                assert "Renovação desconhecida" in claude_card.inner_text()
+                assert claude_card.locator(".quota-reset").count() == 2
+                assert "0%" not in claude_card.inner_text()
                 report["assertions"].append(
-                    "past reset expires percentage; UI shows unknown, never 0%"
+                    "expired and missing resets hide API/UI quota percentages; "
+                    "local status remains; never 0%"
                 )
                 _screenshot(
                     page,
                     output_dir / "state-reset-expired.png",
                     {
-                        "state": "Claude synthetic expired reset; percentage unknown",
+                        "state": "Claude synthetic expired and missing resets; quotas unknown",
                         "theme": "light",
                         "viewport_css_px": [1440, 900],
                         "device_scale_factor": 1,
@@ -619,8 +1810,12 @@ def main(argv: list[str] | None = None) -> int:
                 _wait_until(lambda: call_counts["claude"] >= 4, "restore future synthetic reset")
 
                 # Codex uses only in-memory fake identities/account data.
-                page.get_by_label("Permitir leitura local: Codex CLI").check()
+                page.get_by_label("Permitir consulta de quota oficial: Codex CLI").check()
                 _wait_until(lambda: call_counts["codex"] >= 1, "synthetic Codex read")
+                assert call_counts["codex_history"] == 0
+                assert (
+                    dashboard.service.get_snapshot()["sources"]["codex_history"]["consent"] is False
+                )
                 codex_card = page.locator("article[aria-label='Codex CLI']")
                 codex_card.get_by_text("Principal", exact=True).wait_for(timeout=5000)
                 codex_card.get_by_text("Secundária", exact=True).wait_for(timeout=5000)
@@ -631,7 +1826,7 @@ def main(argv: list[str] | None = None) -> int:
 
                 # AGY parser reads canonical temporary fixture only after its checkbox opt-in.
                 page.get_by_label("Período").select_option("today")
-                page.get_by_label("Permitir leitura local: Antigravity CLI").check()
+                page.get_by_label("Permitir leitura de histórico local: Antigravity CLI").check()
                 page.get_by_role("cell", name="gemini-2.5-flash").wait_for(timeout=6000)
                 model_rows = _rows(page)
                 assert model_rows["gemini-2.5-flash"][1:7] == ["0", "—", "17", "—", "3", "6"]
@@ -684,6 +1879,91 @@ def main(argv: list[str] | None = None) -> int:
                     "DOM/API/settings expose no transcript content"
                 )
 
+                page.get_by_label("Fonte do histórico local").select_option("claude_history")
+                page.get_by_label("Período").select_option("today")
+                claude_quota_reads_before_history = call_counts["claude"]
+                page.get_by_label("Permitir leitura de histórico local: Claude Code").check()
+                _wait_until(
+                    lambda: (
+                        call_counts["claude_history"] == 1
+                        and dashboard.service.get_snapshot()["sources"]["claude_history"]["status"]
+                        == "available"
+                    ),
+                    "synthetic Claude local history",
+                )
+                _wait_until(
+                    lambda: "claude-sonnet-4-5" in page.locator("#model-rows").inner_text(),
+                    "Claude history row rendered",
+                )
+                claude_history_rows = _rows(page)
+                assert claude_history_rows["claude-sonnet-4-5"][1:7] == [
+                    "12",
+                    "—",
+                    "7",
+                    "—",
+                    "3",
+                    "2",
+                ]
+                assert call_counts["claude"] == claude_quota_reads_before_history
+
+                page.get_by_label("Fonte do histórico local").select_option("codex_history")
+                codex_quota_reads_before_history = call_counts["codex"]
+                page.get_by_label("Permitir leitura de histórico local: Codex CLI").check()
+                _wait_until(
+                    lambda: (
+                        call_counts["codex_history"] == 1
+                        and dashboard.service.get_snapshot()["sources"]["codex_history"]["status"]
+                        == "partial"
+                    ),
+                    "synthetic Codex local history",
+                )
+                _wait_until(
+                    lambda: "gpt-6.1-sol" in page.locator("#model-rows").inner_text(),
+                    "Codex history row rendered",
+                )
+                codex_history_rows = _rows(page)
+                assert codex_history_rows["gpt-6.1-sol"][1:7] == [
+                    "20",
+                    "—",
+                    "8",
+                    "—",
+                    "5",
+                    "—",
+                ]
+                unknown_model_row = codex_history_rows["Modelo não identificado"]
+                assert unknown_model_row[1:7] == ["7", "—", "3", "—", "0", "—"]
+                assert unknown_model_row[7] == "Parcial"
+                history_snapshot = dashboard.service.get_snapshot()["sources"]
+                codex_history = history_snapshot["codex_history"]
+                assert codex_history["coverage_partial"] is True
+                assert codex_history["totals"]["input_tokens"] is None
+                assert codex_history["totals"]["output_tokens"] is None
+                codex_api_snapshot = page.evaluate(
+                    "async () => await (await fetch('/api/snapshot')).json()"
+                )
+                codex_api_history = codex_api_snapshot["sources"]["codex_history"]
+                assert codex_api_history["totals"]["input_tokens"] is None
+                assert codex_api_history["totals"]["output_tokens"] is None
+                api_unknown = next(
+                    row
+                    for row in codex_api_history["periods"]["today"]["models"]
+                    if row["model"] == "Modelo não identificado"
+                )
+                assert (api_unknown["input_tokens"], api_unknown["output_tokens"]) == (7, 3)
+                assert api_unknown["coverage_partial"] is True
+                assert history_snapshot["claude_history"]["consent"] is True
+                assert history_snapshot["codex_history"]["consent"] is True
+                assert history_snapshot["claude"]["consent"] is True
+                assert history_snapshot["codex"]["consent"] is True
+                assert call_counts["claude"] == claude_quota_reads_before_history
+                assert call_counts["codex"] == codex_quota_reads_before_history
+                serialized_history = json.dumps(history_snapshot, ensure_ascii=False)
+                assert not any(value in serialized_history for value in private_values)
+                report["assertions"].append(
+                    "separate Claude/Codex history opt-ins; metadata-only counters; "
+                    "conflict-safe partial subtotal; unknown global totals; no content leakage"
+                )
+
                 # Verify keyboard operation, live region, labels, table scope, and focus.
                 page.get_by_label("Tema").focus()
                 page.keyboard.press("Tab")
@@ -694,7 +1974,10 @@ def main(argv: list[str] | None = None) -> int:
                 assert focus_width >= 2
                 assert page.locator("#source-cards").get_attribute("aria-live") == "polite"
                 assert page.locator("table th[scope='col']").count() == 8
-                assert page.get_by_label("Permitir leitura local: Claude Code").count() == 1
+                assert (
+                    page.get_by_label("Permitir consulta de quota oficial: Claude Code").count()
+                    == 1
+                )
                 assert page.locator("progress[aria-label]").count() >= 1
                 report["assertions"].append(
                     "keyboard focus/outline, live region, labelled controls, table and progress"
@@ -758,9 +2041,10 @@ def main(argv: list[str] | None = None) -> int:
                 with fixture_lock:
                     agy_barrier["next"] = True
                 advance_source_read_floor("antigravity_cli")
+                page.get_by_label("Fonte do histórico local").select_option("antigravity_cli")
                 page.get_by_role("button", name="Atualizar autorizadas").click()
                 assert agy_barrier["entered"].wait(4), "AGY controlled read did not enter barrier"
-                page.get_by_label("Permitir leitura local: Antigravity CLI").uncheck()
+                page.get_by_label("Permitir leitura de histórico local: Antigravity CLI").uncheck()
                 page.locator("#model-rows").get_by_text(
                     "Autorize Antigravity CLI para ler histórico local."
                 ).wait_for(timeout=5000)
@@ -776,7 +2060,7 @@ def main(argv: list[str] | None = None) -> int:
                     },
                     screenshots,
                 )
-                page.get_by_label("Permitir leitura local: Antigravity CLI").check()
+                page.get_by_label("Permitir leitura de histórico local: Antigravity CLI").check()
                 page.locator("#model-rows").get_by_text(
                     "Nenhuma contagem com horário conhecido neste período."
                 ).wait_for(timeout=5000)
@@ -793,8 +2077,10 @@ def main(argv: list[str] | None = None) -> int:
                     "disconnect clears counts; reconnect fences delayed generation; "
                     "rewritten temporary fixture B wins"
                 )
+                mark_phase("functional_lifecycle_checks_passed")
 
                 # Real CSS zoom: keep target raster size; reduce CSS viewport by zoom factor.
+                mark_phase("visual_matrix_started")
                 for theme in THEMES:
                     for target_width, target_height in VIEWPORTS:
                         for zoom in DPRS:
@@ -804,8 +2090,37 @@ def main(argv: list[str] | None = None) -> int:
                                 viewport={"width": width, "height": height},
                                 device_scale_factor=zoom,
                             )
+                            matrix_context_id = (
+                                f"{report['run_id']}-ctx-matrix-"
+                                f"{report['matrix_contexts_created'] + 1:02d}"
+                            )
+                            matrix_contexts.append((matrix_context_id, matrix_context))
+                            report["owned_contexts"][matrix_context_id] = {
+                                "role": "visual_matrix",
+                                "close_started_phase": None,
+                                "close_started_at_utc": None,
+                                "close_started_monotonic": None,
+                                "close_call_succeeded": False,
+                                "closed_event": False,
+                            }
+                            report["matrix_contexts_created"] += 1
+                            matrix_context.set_default_timeout(15_000)
+                            matrix_context.set_default_navigation_timeout(15_000)
+                            matrix_context.on(
+                                "close",
+                                lambda *_args, context_id=matrix_context_id: _context_closed(
+                                    report, context_id
+                                ),
+                            )
                             matrix_page = matrix_context.new_page()
-                            _instrument_page(matrix_page, report["origin"], report, private_values)
+                            _instrument_page(
+                                matrix_page,
+                                report["origin"],
+                                report,
+                                private_values,
+                                correlator,
+                                matrix_context_id,
+                            )
                             _wait_page(matrix_page, dashboard.url)
                             matrix_page.get_by_label("Tema").select_option(theme)
                             matrix_page.reload(wait_until="domcontentloaded")
@@ -828,7 +2143,7 @@ def main(argv: list[str] | None = None) -> int:
                                 "getComputedStyle(document.documentElement).zoom"
                             )
                             assert float(actual_zoom) == zoom
-                            assert matrix_page.locator("#source-cards article").count() == 3
+                            _assert_source_cards(matrix_page)
                             assert (
                                 matrix_page.locator("#model-rows")
                                 .get_by_text("gemini-2.5-flash")
@@ -920,10 +2235,21 @@ def main(argv: list[str] | None = None) -> int:
                                 },
                                 screenshots,
                             )
-                            matrix_context.close()
+                            _start_context_close(
+                                report, matrix_context_id, "matrix_context_close_started"
+                            )
+                            try:
+                                matrix_context.close()
+                            except Exception:
+                                _finish_context_close(report, matrix_context_id, False)
+                                raise
+                            _finish_context_close(report, matrix_context_id, True)
+                            matrix_contexts.remove((matrix_context_id, matrix_context))
+                            report["matrix_contexts_closed"] += 1
                 report["assertions"].append(
                     "18 bundled-UI screenshots; 3 themes × 2 rasters; actual CSS zoom 1, 1.5, 2"
                 )
+                mark_phase("visual_matrix_complete")
 
                 # UI shutdown is local API action only; no OS process is terminated by E2E.
                 page.get_by_role("button", name="Encerrar NeuralMeter").click()
@@ -933,21 +2259,91 @@ def main(argv: list[str] | None = None) -> int:
                 report["assertions"].append(
                     "same-origin CSRF shutdown acknowledged; test cleanup stops workers"
                 )
-                context.close()
-                browser.close()
+                mark_phase("shutdown_acknowledged")
+            finally:
+                mark_phase("browser_cleanup_started")
+                if context is not None:
+                    _start_context_close(report, main_context_id, "browser_context_close_started")
+                    try:
+                        context.close()
+                        report["browser_context_close_call_succeeded"] = True
+                        _finish_context_close(report, main_context_id, True)
+                    except Exception as exc:
+                        report["browser_context_close_error"] = repr(exc)
+                        _finish_context_close(report, main_context_id, False)
+                for matrix_context_id, matrix_context in list(matrix_contexts):
+                    _start_context_close(report, matrix_context_id, "matrix_context_close_started")
+                    try:
+                        matrix_context.close()
+                        _finish_context_close(report, matrix_context_id, True)
+                        matrix_contexts.remove((matrix_context_id, matrix_context))
+                        report["matrix_contexts_closed"] += 1
+                    except Exception as exc:
+                        _finish_context_close(report, matrix_context_id, False)
+                        report["matrix_context_close_errors"].append(repr(exc))
+                if browser is not None:
+                    try:
+                        browser.close()
+                        report["browser_close_call_succeeded"] = True
+                    except Exception as exc:
+                        report["browser_close_error"] = repr(exc)
+                if playwright_manager is not None:
+                    try:
+                        playwright_manager.__exit__(*sys.exc_info())
+                        report["playwright_manager_stopped"] = True
+                    except Exception as exc:
+                        report["playwright_manager_stop_error"] = repr(exc)
+                mark_phase("playwright_cleanup_complete")
         finally:
+            mark_phase("dashboard_cleanup_started")
             for barrier in barriers.values():
                 barrier["release"].set()
-            dashboard.close()
+            consent_failure_gate["hold"] = False
+            consent_failure_gate["release"].set()
+            server_close = report["dashboard_server_close"]
+            server_close["close_started_phase"] = "dashboard_server_close_started"
+            server_close["close_started_at_utc"] = datetime.now(UTC).isoformat()
+            server_close["close_started_monotonic"] = time.monotonic()
+            try:
+                dashboard.close()
+                server_close["close_call_succeeded"] = True
+                report["dashboard_close_call_succeeded"] = True
+            except Exception as exc:
+                report["dashboard_close_error"] = repr(exc)
+            if original_service_set_consent is not None:
+                dashboard.service.set_consent = original_service_set_consent
+            report["consent_failure_gate_released"] = consent_failure_gate["release"].is_set()
+            server_close["close_completed_phase"] = "dashboard_server_close_complete"
+            server_close["close_completed_at_utc"] = datetime.now(UTC).isoformat()
+            report["dashboard_server_joined"] = not dashboard.thread.is_alive()
+            report["owned_workers_joined"] = all(
+                not worker.thread.is_alive() for worker in dashboard.service.workers.values()
+            )
+            report["identity_monitor_joined"] = not dashboard.service.identity_thread.is_alive()
+            if os.name == "nt":
+                try:
+                    report["browser_process_joined"], report["browser_process_exit_code"] = (
+                        _wait_and_close_process_handle(browser_process_handle, 5000)
+                    )
+                except Exception as exc:
+                    report["browser_process_join_error"] = repr(exc)
+                try:
+                    report["playwright_driver_joined"], report["playwright_driver_exit_code"] = (
+                        _wait_and_close_process_handle(driver_process_handle, 5000)
+                    )
+                except Exception as exc:
+                    report["playwright_driver_join_error"] = repr(exc)
+            else:
+                report["browser_process_joined"] = report["browser_disconnected"]
+                report["playwright_driver_joined"] = True
             _SourceService._readers = original_readers
             _SourceService._identity_readers = original_identity_readers
+            _finalize_lifecycle_abort_candidates(report)
+            mark_phase("dashboard_cleanup_complete")
 
+        _finalize_expected_console_candidates(report)
         report["source_read_counts"] = dict(call_counts)
         report["identity_probe_counts"] = dict(probe_counts)
-        report["owned_workers_joined"] = all(
-            not worker.thread.is_alive() for worker in dashboard.service.workers.values()
-        )
-        report["identity_monitor_joined"] = not dashboard.service.identity_thread.is_alive()
         report["settings_legacy_value_preserved"] = (
             json.loads((data_dir / "settings.json").read_text(encoding="utf-8")).get(
                 "unrelated_legacy_setting"
@@ -960,6 +2356,24 @@ def main(argv: list[str] | None = None) -> int:
         report["private_fixture_leak_count"] = len(report["privacy_leaks"])
         report["page_error_count"] = len(report["page_errors"])
         report["console_warning_or_error_count"] = len(report["console_messages"])
+        try:
+            post_snapshot = _verify_source_snapshot()
+        except (AssertionError, AttributeError, OSError, TypeError, ValueError) as exc:
+            report["status"] = "FAIL"
+            report["source_snapshot_verification_error"] = repr(exc)
+            raise
+        report["source_snapshot_post_e2e"] = post_snapshot
+        report["source_file_manifest_sha256_after_e2e"] = post_snapshot["manifest_sha256"]
+        report["source_file_manifest_verified_after_e2e"] = True
+        report["source_file_manifest_screenshot_bindings_verified"] = bool(screenshots) and all(
+            entry.get("source_file_manifest_binding_verified") is True
+            and entry.get("source_file_manifest_sha256_before") == SOURCE_MANIFEST_SHA256
+            and entry.get("source_file_manifest_sha256_after") == SOURCE_MANIFEST_SHA256
+            for entry in screenshots
+        )
+        if not report["source_file_manifest_screenshot_bindings_verified"]:
+            report["status"] = "FAIL"
+            raise AssertionError("screenshot source snapshot bindings are incomplete")
         report["status"] = "PASS"
         if (
             report["external_requests"]
@@ -976,6 +2390,47 @@ def main(argv: list[str] | None = None) -> int:
         if not report["owned_workers_joined"] or not report["identity_monitor_joined"]:
             report["status"] = "FAIL"
             raise AssertionError("owned dashboard workers did not join")
+        if (
+            len(report["expected_api_rejections"]) != 2
+            or len(report["consent_poll_race_cases"]) != 2
+            or {item.get("case") for item in report["consent_poll_race_cases"]}
+            != {"opt-in", "opt-out"}
+            or any(
+                not rejection.get("request_finished")
+                or not rejection.get("generic_body_verified")
+                or rejection.get("status") != 500
+                or rejection.get("body_bytes") != 16
+                for rejection in report["expected_api_rejections"]
+            )
+            or any(
+                item.get("post_elapsed_ms", 0) < 3200
+                or item.get("snapshot_gets_completed_while_post_pending", 0) < 1
+                or item.get("request_aborted") is not False
+                for item in report["consent_poll_race_cases"]
+            )
+            or len(report["expected_console_rejections"]) > len(report["expected_api_rejections"])
+            or any(
+                candidate.get("cleanup_proven") is None
+                for candidate in report["lifecycle_abort_candidates"]
+            )
+        ):
+            report["status"] = "FAIL"
+            raise AssertionError("consent rejection or lifecycle abort correlation incomplete")
+        if (
+            not report["dashboard_server_joined"]
+            or not report["dashboard_close_call_succeeded"]
+            or not report["browser_process_joined"]
+            or not report["playwright_driver_joined"]
+            or not report["browser_context_closed"]
+            or not report["browser_disconnected"]
+            or not report["browser_context_close_call_succeeded"]
+            or not report["browser_close_call_succeeded"]
+            or not report["playwright_manager_stopped"]
+            or report["matrix_contexts_created"] != report["matrix_contexts_closed"]
+            or report["matrix_context_close_errors"]
+        ):
+            report["status"] = "FAIL"
+            raise AssertionError("owned browser or dashboard resources did not close")
 
     manifest_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
     manifest_hash = hashlib.sha256(manifest_path.read_bytes()).hexdigest()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import math
 import os
@@ -14,6 +15,7 @@ import threading
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 USS_LIMIT_MB = 50.0
 CPU_LIMIT_PCT = 1.0
@@ -70,6 +72,37 @@ def measure_cli_delivery_latency(frames: int = 20, timeout: float = 2.0) -> list
     finally:
         hud.close()
     return latencies
+
+
+def measure_loopback_snapshot_latency(dashboard_url: str, samples: int = 30) -> list[float]:
+    """Measure real loopback GET latency without proxies or browser/provider traffic."""
+    if samples < 1:
+        raise ValueError("HTTP sample count must be positive")
+    parsed = urlsplit(dashboard_url)
+    if parsed.scheme != "http" or parsed.hostname != "127.0.0.1" or parsed.path != "/":
+        raise ValueError("Dashboard URL must use literal loopback origin")
+    port = parsed.port
+    if port is None:
+        raise ValueError("Dashboard URL must include port")
+    host = f"127.0.0.1:{port}"
+    timings = []
+    for _ in range(samples):
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+        started = time.perf_counter()
+        try:
+            connection.request(
+                "GET",
+                "/api/snapshot",
+                headers={"Host": host, "Accept": "application/json"},
+            )
+            response = connection.getresponse()
+            if response.status != 200:
+                raise RuntimeError(f"snapshot HTTP {response.status}")
+            response.read()
+            timings.append((time.perf_counter() - started) * 1000)
+        finally:
+            connection.close()
+    return timings
 
 
 def _record_owned_tree(root_pid: int, records: dict, psutil_module) -> None:
@@ -173,6 +206,7 @@ def measure_idle_resources(
     frames: int = 20,
     readiness_timeout: float = 30.0,
     artifact_dir: Path | str | None = None,
+    http_samples: int = 0,
 ) -> dict:
     """Measure ready QApplication process tree owned by this profiler instance."""
     import psutil
@@ -203,7 +237,7 @@ def measure_idle_resources(
         records: dict = {}
         with stderr_path.open("wb") as stderr_stream:
             launcher = subprocess.Popen(
-                [sys.executable, "-m", "neuralmeter"],
+                [sys.executable, "-m", "neuralmeter", "--port", "0", "--no-browser"],
                 env=env,
                 stdout=subprocess.DEVNULL,
                 stderr=stderr_stream,
@@ -218,6 +252,10 @@ def measure_idle_resources(
                     timeout=readiness_timeout,
                     stderr_path=stderr_path,
                 )
+                ready = json.loads(ready_file.read_text(encoding="utf-8"))
+                dashboard_url = ready.get("dashboard_url")
+                if http_samples and not isinstance(dashboard_url, str):
+                    raise RuntimeError("combined runtime did not publish Dashboard URL")
                 _record_owned_tree(launcher.pid, records, psutil)
                 if ready_pid not in records:
                     raise RuntimeError("Qt-ready PID not in profiler-owned process tree")
@@ -246,21 +284,39 @@ def measure_idle_resources(
                         sum(process.cpu_percent(None) for process in active) / cores
                     )
                 uss_mb, rss_mb = _owned_tree_metrics(records, psutil, cores)
+                http_timings = (
+                    measure_loopback_snapshot_latency(dashboard_url, http_samples)
+                    if http_samples
+                    else []
+                )
                 latency = measure_cli_delivery_latency(frames)
                 count = len(_active_owned(records, psutil))
             finally:
                 _terminate_owned_tree(launcher, records, psutil)
-    return {
+    result = {
         "uss_mb": round(uss_mb, 1),
         "rss_mb": round(rss_mb, 1),
         "cpu_pct_avg": round(sum(cpu_samples_pct) / len(cpu_samples_pct), 3),
         "measured_process_count": count,
-        "readiness": "QApplication + visible HudWindow event loop handshake",
+        "readiness": "single LocalSourceService + live Dashboard + visible HudWindow event loop",
         "fake_cli_delivery_p50_ms": round(percentile(latency, 50), 2),
         "fake_cli_delivery_p95_ms": round(percentile(latency, 95), 2),
         "latency_evidence": "synthetic collector signal; real provider and network excluded",
         "app_stderr_path": str(stderr_path),
     }
+    if http_timings:
+        result.update(
+            {
+                "http_requests": len(http_timings),
+                "http_snapshot_p50_ms": round(percentile(http_timings, 50), 2),
+                "http_snapshot_p95_ms": round(percentile(http_timings, 95), 2),
+                "http_latency_evidence": (
+                    "actual loopback GET /api/snapshot against combined runtime; "
+                    "browser rendering and provider calls excluded"
+                ),
+            }
+        )
+    return result
 
 
 def evaluate(result: dict) -> list[str]:
@@ -272,6 +328,9 @@ def evaluate(result: dict) -> list[str]:
     if result["fake_cli_delivery_p95_ms"] >= LATENCY_P95_LIMIT_MS:
         latency = result["fake_cli_delivery_p95_ms"]
         failures.append(f"fake CLI delivery p95 {latency} ms >= {LATENCY_P95_LIMIT_MS}")
+    if result.get("http_snapshot_p95_ms", 0) >= LATENCY_P95_LIMIT_MS:
+        latency = result["http_snapshot_p95_ms"]
+        failures.append(f"HTTP snapshot p95 {latency} ms >= {LATENCY_P95_LIMIT_MS}")
     return failures
 
 
@@ -280,8 +339,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--report-only", action="store_true")
     parser.add_argument("--artifact-dir", type=Path)
+    parser.add_argument("--http-samples", type=int, default=30)
     args = parser.parse_args(argv)
-    result = measure_idle_resources(artifact_dir=args.artifact_dir)
+    if args.http_samples < 0:
+        parser.error("--http-samples must be non-negative")
+    result = measure_idle_resources(
+        artifact_dir=args.artifact_dir,
+        http_samples=args.http_samples,
+    )
     failures = evaluate(result)
     result["fails"] = failures
     print(json.dumps(result, indent=None if args.json else 2))
