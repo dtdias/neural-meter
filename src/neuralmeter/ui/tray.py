@@ -64,6 +64,7 @@ class TrayController(QSystemTrayIcon):
         on_antigravity_changed: Callable[[bool], None] | None = None,
         quota_visibility: dict | None = None,
         on_quota_visibility_changed: Callable[[dict], None] | None = None,
+        on_open_dashboard: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(make_tray_icon())
         self.on_privacy_changed = on_privacy_changed
@@ -82,6 +83,10 @@ class TrayController(QSystemTrayIcon):
         self.menu = QMenu()
         self.act_toggle = self.menu.addAction("Mostrar/Ocultar HUD")
         self.act_toggle.triggered.connect(lambda: hud.toggle_visible())
+        self.act_dashboard = None
+        if on_open_dashboard is not None:
+            self.act_dashboard = self.menu.addAction("Abrir Dashboard")
+            self.act_dashboard.triggered.connect(on_open_dashboard)
 
         self.act_compact = self.menu.addAction("Modo compacto")
         self.act_compact.setCheckable(True)
@@ -116,6 +121,7 @@ class TrayController(QSystemTrayIcon):
         hud.renewed.connect(self.notify_renewal)
 
         self.act_limits = self.menu.addAction("Configurar limites…")
+        self.act_limits.setEnabled(conn is not None)
         self.act_limits.triggered.connect(self._configure_limits)
 
         self.act_autostart = self.menu.addAction("Iniciar com o Windows")
@@ -156,6 +162,7 @@ class TrayController(QSystemTrayIcon):
         self.act_private.toggled.connect(self._on_private_toggled)
 
         self.act_clear = self.menu.addAction("Apagar histórico local…")
+        self.act_clear.setEnabled(conn is not None)
         self.act_clear.triggered.connect(self._clear_history)
 
         self.menu.addSeparator()
@@ -291,6 +298,7 @@ def build_tray(
     on_antigravity_changed: Callable[[bool], None] | None = None,
     quota_visibility: dict | None = None,
     on_quota_visibility_changed: Callable[[dict], None] | None = None,
+    on_open_dashboard: Callable[[], None] | None = None,
 ) -> TrayController:
     return TrayController(
         hud,
@@ -309,4 +317,5 @@ def build_tray(
         on_antigravity_changed,
         quota_visibility,
         on_quota_visibility_changed,
+        on_open_dashboard,
     )

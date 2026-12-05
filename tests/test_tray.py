@@ -31,6 +31,14 @@ def test_actions_drive_hud(qapp):
     assert quits == [1]
 
 
+def test_tray_opens_existing_dashboard(qapp):
+    opened = []
+    tray = build_tray(HudWindow(), lambda: None, on_open_dashboard=lambda: opened.append(True))
+    assert tray.act_dashboard is not None
+    tray.act_dashboard.trigger()
+    assert opened == [True]
+
+
 def test_hud_changes_sync_menu(qapp):
     hud = HudWindow(opacity=60)
     tray = build_tray(hud, lambda: None)
@@ -83,6 +91,12 @@ def test_menu_order(qapp):
         "-",
         "Sair",
     ]
+
+
+def test_database_actions_disabled_without_database_connection(qapp):
+    tray = build_tray(HudWindow(), lambda: None, conn=None)
+    assert not tray.act_limits.isEnabled()
+    assert not tray.act_clear.isEnabled()
 
 
 def test_cli_opt_in_toggle_labels_connect_and_disconnect(qapp):

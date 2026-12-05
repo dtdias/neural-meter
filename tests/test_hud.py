@@ -1,5 +1,6 @@
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from PySide6.QtCore import QEvent, QPoint, Qt
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtTest import QTest
@@ -44,6 +45,23 @@ def test_codex_cli_quota_uses_visible_codex_source(qapp):
     assert "primary: 38% usado" in hud.codex_status.text()
     assert "secondary" not in hud.codex_status.text()
     assert not hasattr(hud, "rows")
+
+
+def test_antigravity_cli_detection_shows_unsupported_without_quota(qapp):
+    hud = HudWindow()
+    hud.on_update("antigravity_cli", {"status": "quota_unsupported", "version": "1.5.9"})
+    assert "Antigravity CLI" in hud.antigravity_cli_status.text()
+    assert "consulta de quotas ainda não suportada" in hud.antigravity_cli_status.text()
+    assert "1.5.9" in hud.antigravity_cli_status.text()
+    assert "%" not in hud.antigravity_cli_status.text()
+    assert hud._payloads["antigravity"]["status"] == "not_connected"
+
+
+def test_antigravity_cli_discovery_failure_is_not_reported_as_absent(qapp):
+    hud = HudWindow()
+    hud.on_update("antigravity_cli", {"status": "discovery_unavailable"})
+    assert "descoberta indisponível; tente novamente" in hud.antigravity_cli_status.text()
+    assert "%" not in hud.antigravity_cli_status.text()
 
 
 def test_hidden_quota_selection_keeps_source_connection_state_visible(qapp):
@@ -364,4 +382,30 @@ def test_toggle_visible(qapp):
     assert not hud.isVisible()
     hud.toggle_visible()
     assert hud.isVisible()
+    hud.close()
+
+
+@pytest.mark.parametrize(
+    "saved_position",
+    [
+        "not-a-coordinate-pair",
+        {"x": 10, "y": 20},
+        [10],
+        [10, 20, 30],
+        [float("inf"), 20],
+        [2**31, 20],
+    ],
+)
+def test_invalid_saved_position_uses_visual_fallback(qapp, monkeypatch, saved_position):
+    from neuralmeter.ui import hud as hud_module
+    from neuralmeter.ui.snap import clamp_to_screens
+
+    areas = [(0, 0, 1280, 720)]
+    monkeypatch.setattr(hud_module, "_areas", lambda: areas)
+    hud = HudWindow()
+    expected = clamp_to_screens(None, (hud.width(), hud.height()), areas)
+
+    hud.apply_saved_position(saved_position)
+
+    assert (hud.x(), hud.y()) == expected
     hud.close()

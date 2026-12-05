@@ -31,3 +31,16 @@ def test_web_http_resource_gate_thresholds():
         "http_snapshot_p95_ms": 100,
     }
     assert len(perf_web.evaluate(bad)) == 3
+
+
+def test_snapshot_latency_uses_literal_loopback(tmp_path):
+    from neuralmeter.web import LocalDashboard
+
+    dashboard = LocalDashboard(port=0, data_dir=tmp_path)
+    dashboard.start(open_browser=False)
+    try:
+        timings = perf_web.measure_loopback_snapshot_latency(dashboard.url, samples=2)
+        assert len(timings) == 2
+        assert all(value >= 0 for value in timings)
+    finally:
+        dashboard.close()

@@ -22,12 +22,11 @@ def main(argv: list[str] | None = None) -> int:
     if "--help" in argv or "-h" in argv:
         print(
             "Uso: neuralmeter [--port PORT] [--no-browser]\n"
-            "Inicia dashboard local em 127.0.0.1:8766."
+            "Inicia HUD e dashboard local em 127.0.0.1:8766."
         )
         return 0
     if sys.stdout is not None:
-        print(f"NeuralMeter {__version__} - dashboard local")
-    from neuralmeter.web import LocalDashboard
+        print(f"NeuralMeter {__version__} - HUD + dashboard local")
 
     port = 8766
     if "--port" in argv:
@@ -41,18 +40,30 @@ def main(argv: list[str] | None = None) -> int:
             print("--port exige inteiro entre 0 e 65535.")
             return 2
     try:
-        dashboard = LocalDashboard(port=port)
+        from neuralmeter.config import get_data_dir
+        from neuralmeter.web import LocalDashboard, LocalSourceService
+
+        service = LocalSourceService(get_data_dir())
     except OSError:
-        print(f"Porta local indisponível ({port}); escolha --port PORT ou --port 0.")
+        print("Serviço local indisponível; verifique acesso às fontes autorizadas.")
         return 2
     try:
+        try:
+            dashboard = LocalDashboard(port=port, service=service, owns_service=False)
+        except OSError:
+            print(f"Porta local indisponível ({port}); escolha --port PORT ou --port 0.")
+            return 2
         dashboard.start(open_browser="--no-browser" not in argv)
         print(f"Dashboard local: {dashboard.url}")
-        dashboard.wait_for_shutdown()
+        from neuralmeter.ui.app import run_app
+
+        return run_app(argv, source_service=service, dashboard=dashboard)
     except KeyboardInterrupt:
         return 0
     finally:
-        dashboard.close()
+        if "dashboard" in locals():
+            dashboard.close()
+        service.close()
 
 
 if __name__ == "__main__":

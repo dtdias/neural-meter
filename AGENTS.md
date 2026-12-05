@@ -1,12 +1,13 @@
 # AGENTS.md — NeuralMeter
 
-## Escopo de produto vigente (2026-11-16)
-- Interface web local em navegador, servida somente em `127.0.0.1`; origem dos dados continua CLI: Claude Code, Codex CLI e Antigravity CLI (opt-in). Sem extensão/MV3/WebSocket, coleta de browser ou bind LAN; release notes antigas são histórico e não devem ser reescritas.
-- Dashboard lista fontes CLI; descoberta local não autoriza coleta. Consentimento explícito opt-in persiste por fonte. Preferência de tema e seleção visual não habilitam coleta.
+## Escopo de produto vigente (2026-12-02)
+- Execução normal abre Dashboard local em navegador e HUD/tray simultaneamente. Ambos usam um único `LocalSourceService`: Dashboard por HTTP em `127.0.0.1`; HUD por adaptador em processo sobre snapshot sanitizado. Sem coletores, monitores de identidade ou fontes de quota duplicados.
+- Fontes CLI: Claude Code, Codex CLI e Antigravity CLI (histórico local, opt-in). Antigravity IDE permanece fonte separada, experimental e opt-in. Sem extensão/MV3/WebSocket, coleta de conversas/browser ou bind LAN; release notes antigas são histórico e não devem ser reescritas.
+- Ambas as interfaces mostram o mesmo estado de fontes e consentimentos. Descoberta local não autoriza coleta. Consentimento explícito opt-in persiste por fonte. Preferências visuais e abertura/visibilidade de interface não habilitam coleta.
 - Proibidos: prompt/inferência, login/refresh, browser endpoints, setup automático, edição de config/transcripts de provider, varredura de portas e encerramento de processos do usuário. App persiste somente próprio consentimento opt-in e preferências visuais, preservando demais settings.
 - Auth, instalação, consentimento e disponibilidade de quota são estados distintos. Startup restaura somente opt-ins persistidos `True` literal sem regravar settings; opt-ins falsos/inválidos nunca sondam identidade nem readers. Refresh respeita intervalo mínimo por fonte e `Retry-After`; recusa distingue cooldown de falta de opt-in. TTL, falha, troca de identidade e desconexão limpam todos os campos públicos de quota/uso; ausência permanece unknown, nunca `0%`.
 - SQLite/settings existentes preservados. Startup não aplica purge/retention destrutiva. Interface HTTP local não é collector browser. Installer produz somente NeuralMeter Setup.
-- Testes legados removidos de browser/extensão são N/A por feature removida; testes da nova interface web local são gates aplicáveis.
+- Testes legados de coleta browser/extensão são N/A por feature removida; E2E da UI web local, testes Qt do HUD e gates do runtime combinado são aplicáveis.
 
 ## Regras obrigatórias de sessão
 - **Caveman ultra obrigatório**: toda resposta em modo `/caveman ultra`. Exceções: código, commits, PRs, avisos de segurança/ações irreversíveis (escrever normal).
@@ -15,11 +16,15 @@
   - Após mudanças de código: `graphify update .` (sem LLM; `--force` se removeu código).
 - **Headroom obrigatório**: saída grande (>~4 KB: logs, testes, build, grep, JSON, diffs) passa por `headroom_compress` (via `execute`) antes de entrar no contexto. `headroom_retrieve <hash>` em vez de re-rodar comando. Arquivo a editar / bytes exatos: ler direto.
 
-## Loop autônomo Plan (Opus) ↔ Build (Sonnet)
-- Iniciar: `/loop` (ou sessão nova: `default_agent` = `autopilot`). Config em `opencode.jsonc` + `.opencode/agents/{autopilot,planner,builder}.md` + `.opencode/commands/loop.md` (todos locais, fora do git).
-- Ciclo: `autopilot` (só orquestra) → `planner` (`claude-agent/opus` = Opus 5.5 conectado, não edita código; só `progress.md`) devolve ESPECIFICAÇÃO DE ETAPA → `builder` (`claude-agent/sonnet` = Sonnet 5.5 conectado) implementa → `ETAPA_OK`/`ETAPA_FALHA` → volta ao planner. Repete até o planner responder `PROJETO_COMPLETO` (ou `BLOQUEADO_TOTAL`; 3 falhas seguidas na mesma etapa também param).
+## Loop autônomo Planner → Builder → Supervisor
+- Principal: `planner` (`openai/gpt-6.1-sol#max`), recebe tarefas, lê `progress.md`, consulta Graphify, planeja e altera somente `progress.md`.
+- Implementador: `builder-luna` (`openai/gpt-6-luna#max`), executa etapas, delega workers quando útil, roda gates pesados e envia diff/evidências ao Supervisor.
+- Revisor: `supervisor-terra` (`openai/gpt-6-luna#max`), somente leitura; compara plano/diff, verifica evidências e executa os testes definidos. Retorna veredito ao Builder.
+- Iniciar execução autônoma com `/autonomo` ou `/loop`; nova sessão usa `default_agent` = `planner`. Builder corrige reprovações e solicita nova auditoria; Planner inicia etapa seguinte após aprovação. Repetir até `PROJETO_COMPLETO` ou `BLOQUEADO_TOTAL`; 3 falhas seguidas na mesma etapa também param.
+- Config em `opencode.jsonc` + `.opencode/agents/` + `.opencode/commands/`; locais, ignorados pelo git. `autopilot` permanece compatibilidade sob demanda e delega ao `planner`.
+- Todos agentes/subagentes: português ultracave, Headroom para saídas grandes, RTK para comandos suportados, Graphify antes de análise/edição de código e `graphify update .` após mudanças de código.
 - **Sem perguntas ao usuário** (`question` negado). Toda decisão em aberto é do planner e vai para "Decisões" do `progress.md`; dependência externa faltando = `PREMISSA` explícita + adaptador substituível, não bloqueio.
-- Fim de etapa: branch `feat/<funções>` de `dev`; fase de implementação fica sem commit/push/PR/merge até auditoria explícita aprovada. Após aprovação, Conventional Commit → PR base `dev` → merge commit → atualizar `dev`; `main` nunca é tocada. Sem force ou `git add -f`.
+- Cada tarefa usa branch GitHub `feat/<funções>` própria baseada em `dev`. Fase de implementação fica sem commit/push/PR/merge até auditoria explícita aprovada. Após aprovação, Conventional Commit → push → PR base `dev` → merge conforme proteções → atualizar `dev`. Ao concluir o projeto inteiro, parar e aguardar aprovação explícita do usuário; somente então abrir PR `dev` → `main` e fazer merge se aprovações exigidas forem satisfeitas. Aprovação do Supervisor não substitui aprovação do usuário para `main`. Sem force ou `git add -f`.
 - **Nunca entram em commit**: `graphify-out/`, `opencode.json(c)`, `.opencode/` (já no `.gitignore`). Conferir `git diff --cached --name-only` antes de commitar. Entram: `AGENTS.md`, `prd.md`, `progress.md`, `.gitignore` (1ª etapa os commita).
 - Remote `origin` = `github.com/dtdias/neural-meter`; branches `main` e `dev` existem; `gh` autenticado.
 
@@ -27,9 +32,9 @@
 - `prd.md` = fonte de requisitos; seção 0 local-web/CLI-source vigente supersede requisitos browser históricos. Alterações de escopo exigem pedido do usuário.
 - `progress.md` = estado de execução. Ao concluir etapa: marcar `[x]`, data (AAAA-MM-DD) e nota curta (arquivos/decisões). Etapa iniciada: `[~]`. Nova decisão técnica → seção "Decisões". Ler `progress.md` no início de toda sessão para saber a próxima etapa.
 
-## Stack (decisão vigente: UI web local; fontes CLI-only)
+## Stack (decisão vigente: Dashboard + HUD locais; fontes CLI-only e IDE experimental)
 - Python: `python` no PATH é **3.15.2** (PySide6 pode não ter wheel). Usar sempre `uv` (0.11.32) com `.python-version` = 3.13: `uv run ...`, `uv add ...`. Node 26 / npm 11 disponíveis.
-- App: Python 3.12+, HTTP local em loopback, HTML/CSS/ES modules empacotados localmente; coletores CLI read-only opt-in em background. SQLite legado preservado; build `.exe` via PyInstaller ou Nuitka.
+- App: Python 3.12+, Dashboard HTTP loopback e HUD/tray PySide6 no mesmo processo; HTML/CSS/ES modules empacotados localmente. Um único serviço é dono dos coletores read-only opt-in em background. SQLite/settings legados preservados; build `.exe` via PyInstaller ou Nuitka.
 
 ## Comandos
 - Instalar deps: `uv sync`
@@ -38,8 +43,8 @@
 - 1 teste: `uv run pytest tests/test_config.py::<nome> -q`
 - Lint: `uv run ruff check .`
 - Format: `uv run ruff format .`
-- `uv run neuralmeter [--port PORT] [--no-browser]` abre UI web local (padrão `127.0.0.1:8766`); `--port 0` escolhe porta efêmera. `--server-only` legado retorna exit 2, sem bind/socket.
-- Desempenho web local mede backend+HTTP loopback; Qt sintética não prova gate web. `uv run python scripts/perf_web_check.py [--json]`; teste legado Qt não prova gate web e permanece N/A para UI atual.
+- `uv run neuralmeter [--port PORT] [--no-browser]` abre Dashboard e HUD (padrão Dashboard `127.0.0.1:8766`); `--no-browser` não desliga HUD/servidor; `--port 0` escolhe porta efêmera. `--server-only` legado retorna exit 2, sem bind/socket.
+- Desempenho deve medir runtime combinado e separar limites HTTP/Qt; não prova quota real nem renderização. `uv run python scripts/perf_web_check.py [--json]`; `uv run python scripts/perf_check.py [--json]` requer harness do runtime combinado.
 - E2E da UI local: `uv run --with playwright python scripts/browser_e2e.py`; fixtures sintéticas isoladas, Chrome headless, 18 capturas com CSS `zoom` real 1/1.5/2 e DPR separado. CSS zoom não comprova zoom da toolbar nem DPI físico; relatório deve declarar limite.
 - Gerar ícones (PNG/ICO a partir de assets/logo.svg): `uv run python scripts/build_icons.py`
 - Build exe: `uv run python scripts/build_exe.py --smoke` (gera `dist/NeuralMeter.exe`; `--self-test` = smoke sem UI)

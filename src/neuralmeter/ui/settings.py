@@ -1,10 +1,12 @@
 """Preferencias da UI em settings.json (escrita atomica, sem Qt)."""
 
 import json
+import math
 import os
 import re
 import secrets
 import string
+import threading
 from datetime import timedelta
 from pathlib import Path
 
@@ -24,6 +26,29 @@ QUOTA_VISIBILITY_DEFAULTS = {
 MAX_QUOTA_OVERRIDES = 256
 MAX_SETTINGS_BYTES = 64 * 1024
 QUOTA_DYNAMIC_KEY_PATTERN = re.compile(r"(?:codex_cli|antigravity)_[a-z0-9_-]{1,128}")
+_SETTINGS_LOCK = threading.RLock()
+
+
+class SettingsFileError(OSError):
+    """Existing settings cannot be safely merged or persisted."""
+
+
+def normalize_hud_position(value) -> list[int] | None:
+    """Validate persisted coordinates against Qt's signed integer point domain."""
+    if value is None:
+        return None
+    if type(value) not in (list, tuple) or len(value) != 2:
+        raise SettingsFileError("settings hud_pos is invalid")
+    normalized = []
+    for coordinate in value:
+        if type(coordinate) not in (int, float):
+            raise SettingsFileError("settings hud_pos is invalid")
+        if isinstance(coordinate, float) and not math.isfinite(coordinate):
+            raise SettingsFileError("settings hud_pos is invalid")
+        if coordinate < -(2**31) or coordinate > 2**31 - 1:
+            raise SettingsFileError("settings hud_pos is invalid")
+        normalized.append(int(coordinate))
+    return normalized
 
 
 def parse_quota_visibility(raw) -> dict[str, bool]:
@@ -139,25 +164,71 @@ def settings_path() -> Path:
 
 def load_settings(path: Path | None = None) -> dict:
     path = path or settings_path()
-    data = dict(DEFAULTS)
-    try:
-        with path.open("rb") as stream:
-            payload = stream.read(MAX_SETTINGS_BYTES + 1)
-        if len(payload) > MAX_SETTINGS_BYTES:
+    with _SETTINGS_LOCK:
+        data = dict(DEFAULTS)
+        try:
+            with path.open("rb") as stream:
+                payload = stream.read(MAX_SETTINGS_BYTES + 1)
+            if len(payload) > MAX_SETTINGS_BYTES:
+                return data
+            raw = json.loads(payload.decode("utf-8"))
+        except (OSError, ValueError, RecursionError):
             return data
-        raw = json.loads(payload.decode("utf-8"))
-    except (OSError, ValueError):
+        if isinstance(raw, dict):
+            data.update(raw)
         return data
-    if isinstance(raw, dict):
-        data.update(raw)
-    return data
+
+
+def _serialize_settings(data: dict) -> str:
+    try:
+        out = dict(data)
+        if "hud_pos" in out:
+            out["hud_pos"] = normalize_hud_position(out["hud_pos"])
+        return json.dumps(out, indent=2, ensure_ascii=False)
+    except SettingsFileError:
+        raise
+    except (TypeError, ValueError, IndexError, OverflowError, RecursionError) as exc:
+        raise SettingsFileError("settings cannot be serialized") from exc
 
 
 def save_settings(data: dict, path: Path | None = None) -> None:
     path = path or settings_path()
-    out = dict(data)
-    if out.get("hud_pos") is not None:
-        out["hud_pos"] = [int(out["hud_pos"][0]), int(out["hud_pos"][1])]
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(out, indent=2, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, path)
+    with _SETTINGS_LOCK:
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(_serialize_settings(data), encoding="utf-8")
+        os.replace(tmp, path)
+
+
+def _load_settings_for_update(path: Path) -> dict:
+    try:
+        with path.open("rb") as stream:
+            payload = stream.read(MAX_SETTINGS_BYTES + 1)
+    except FileNotFoundError:
+        return dict(DEFAULTS)
+    except OSError as exc:
+        raise SettingsFileError("settings file cannot be read") from exc
+    if len(payload) > MAX_SETTINGS_BYTES:
+        raise SettingsFileError("settings file exceeds size limit")
+    try:
+        raw = json.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise SettingsFileError("settings file is invalid") from exc
+    if not isinstance(raw, dict):
+        raise SettingsFileError("settings file must contain an object")
+    data = dict(DEFAULTS)
+    data.update(raw)
+    return data
+
+
+def update_settings(updates: dict, path: Path | None = None) -> dict:
+    """Atomically merge shared preferences without dropping concurrent or unknown keys."""
+    if not isinstance(updates, dict):
+        raise ValueError("settings updates must be a dict")
+    path = path or settings_path()
+    with _SETTINGS_LOCK:
+        data = _load_settings_for_update(path)
+        data.update(updates)
+        if len(_serialize_settings(data).encode("utf-8")) > MAX_SETTINGS_BYTES:
+            raise SettingsFileError("updated settings exceed size limit")
+        save_settings(data, path)
+        return data
