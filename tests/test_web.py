@@ -523,7 +523,12 @@ def test_startup_restores_only_literal_persisted_opt_ins_without_rewriting_setti
                 else:
                     assert calls[source] == []
                     assert identities[source] == []
-                assert service.workers[source].enabled is source_flags[source]
+                expected_worker_enabled = (
+                    source_flags["antigravity"] or source_flags["antigravity_cli"]
+                    if source in {"antigravity", "antigravity_cli"}
+                    else source_flags[source]
+                )
+                assert service.workers[source].enabled is expected_worker_enabled
                 assert service.get_snapshot()["sources"][source]["consent"] is source_flags[source]
                 if source in {"claude", "codex"}:
                     assert len(identities[source]) == int(source_flags[source])
@@ -553,6 +558,226 @@ def test_startup_restores_only_literal_persisted_opt_ins_without_rewriting_setti
             release[source].clear()
             if source in identities:
                 identities[source].clear()
+
+
+@pytest.mark.parametrize(
+    "auto_mode",
+    ["absent", True, False, "true"],
+    ids=["legacy", "enabled", "disabled", "invalid"],
+)
+@pytest.mark.parametrize(
+    "legacy_quota,legacy_history", [(False, False), (False, True), (True, False), (True, True)]
+)
+def test_antigravity_startup_consent_matrix_preserves_stored_scope(
+    tmp_path, monkeypatch, auto_mode, legacy_quota, legacy_history
+):
+    import neuralmeter.web as web
+
+    settings = {
+        "antigravity_enabled": legacy_quota,
+        "antigravity_cli_usage_enabled": legacy_history,
+    }
+    if auto_mode != "absent":
+        settings["antigravity_auto_enabled"] = auto_mode
+    settings_path = tmp_path / "settings.json"
+    settings_path.write_text(json.dumps(settings), encoding="utf-8")
+    original = settings_path.read_bytes()
+    now = datetime.now(UTC)
+    calls = []
+    quota_called = threading.Event()
+    history_called = threading.Event()
+
+    def quota_reader(_cancel):
+        calls.append("quota")
+        quota_called.set()
+        return SimpleNamespace(
+            status="available",
+            buckets=[],
+            observed_at=now,
+            identity=None,
+            coverage_partial=False,
+            retry_after=None,
+        )
+
+    def history_reader(_cancel):
+        calls.append("history")
+        history_called.set()
+        return {"status": "no_local_data", "models": [], "periods": {}}
+
+    monkeypatch.setattr(
+        web._SourceService,
+        "_readers",
+        staticmethod(
+            lambda: {
+                "claude": lambda _cancel: None,
+                "codex": lambda _cancel: None,
+                "antigravity": quota_reader,
+                "antigravity_cli": history_reader,
+                "claude_history": lambda _cancel: None,
+                "codex_history": lambda _cancel: None,
+            }
+        ),
+    )
+    monkeypatch.setattr(web._SourceService, "_identity_readers", staticmethod(lambda: {}))
+    quota_allowed = legacy_quota if auto_mode == "absent" else auto_mode is True
+    history_allowed = (
+        legacy_history if auto_mode == "absent" else auto_mode is True and legacy_history
+    )
+    service = web._SourceService(tmp_path)
+    try:
+        assert service.workers["antigravity"] is service.workers["antigravity_cli"]
+        assert service.workers["antigravity"].enabled is (quota_allowed or history_allowed)
+        snapshot = service.get_snapshot()["sources"]
+        assert snapshot["antigravity"]["consent"] is quota_allowed
+        assert snapshot["antigravity_cli"]["consent"] is history_allowed
+        if quota_allowed:
+            assert quota_called.wait(1)
+        if history_allowed:
+            assert history_called.wait(1)
+        if not quota_allowed and not history_allowed:
+            time.sleep(0.03)
+        assert calls.count("quota") == int(quota_allowed)
+        assert calls.count("history") == int(history_allowed)
+        assert settings_path.read_bytes() == original
+    finally:
+        service.close()
+
+
+def test_antigravity_unified_consent_keeps_history_opt_in_separate_and_clears_both_sources(
+    tmp_path, monkeypatch
+):
+    import neuralmeter.web as web
+
+    calls = []
+    quota_called = threading.Event()
+    history_called = threading.Event()
+    now = datetime.now(UTC)
+
+    def quota_reader(_cancel):
+        calls.append("quota")
+        quota_called.set()
+        return SimpleNamespace(
+            status="available",
+            buckets=[],
+            observed_at=now,
+            identity=None,
+            coverage_partial=False,
+            retry_after=None,
+        )
+
+    def history_reader(_cancel):
+        calls.append("history")
+        history_called.set()
+        return {"status": "no_local_data", "models": [], "periods": {}}
+
+    monkeypatch.setattr(
+        web._SourceService,
+        "_readers",
+        staticmethod(
+            lambda: {
+                "claude": lambda _cancel: None,
+                "codex": lambda _cancel: None,
+                "antigravity": quota_reader,
+                "antigravity_cli": history_reader,
+                "claude_history": lambda _cancel: None,
+                "codex_history": lambda _cancel: None,
+            }
+        ),
+    )
+    monkeypatch.setattr(web._SourceService, "_identity_readers", staticmethod(lambda: {}))
+    service = web._SourceService(tmp_path)
+    try:
+        service.set_consent("antigravity_auto", True)
+        assert quota_called.wait(1)
+        assert not history_called.wait(0.05)
+        assert calls == ["quota"]
+        settings = json.loads((tmp_path / "settings.json").read_text(encoding="utf-8"))
+        assert settings["antigravity_auto_enabled"] is True
+        assert settings["antigravity_enabled"] is True
+        assert settings.get("antigravity_cli_usage_enabled") is not True
+        assert service.workers["antigravity"] is service.workers["antigravity_cli"]
+        service.set_consent("antigravity_auto", False)
+        snapshot = service.get_snapshot()["sources"]
+        for source in ("antigravity", "antigravity_cli"):
+            assert snapshot[source]["consent"] is False
+            assert snapshot[source]["quotas"] == []
+            assert snapshot[source]["models"] == []
+            assert snapshot[source]["periods"] == {}
+        settings = json.loads((tmp_path / "settings.json").read_text(encoding="utf-8"))
+        assert settings["antigravity_auto_enabled"] is False
+        assert settings["antigravity_enabled"] is False
+        assert settings.get("antigravity_cli_usage_enabled") is not True
+    finally:
+        service.close()
+
+
+def test_antigravity_rate_limited_quota_keeps_separately_opted_in_history_available(
+    tmp_path, monkeypatch
+):
+    import neuralmeter.web as web
+
+    settings_path = tmp_path / "settings.json"
+    settings_path.write_text(
+        json.dumps(
+            {
+                "antigravity_auto_enabled": True,
+                "antigravity_enabled": True,
+                "antigravity_cli_usage_enabled": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    quota_called = threading.Event()
+    history_called = threading.Event()
+    now = datetime.now(UTC)
+
+    def quota_reader(_cancel):
+        quota_called.set()
+        return SimpleNamespace(
+            status="rate_limited",
+            retry_after=300,
+            buckets=[],
+            observed_at=now,
+            identity=None,
+            coverage_partial=False,
+        )
+
+    def history_reader(_cancel):
+        history_called.set()
+        return {"status": "no_local_data", "models": [], "periods": {}}
+
+    monkeypatch.setattr(
+        web._SourceService,
+        "_readers",
+        staticmethod(
+            lambda: {
+                "claude": lambda _cancel: None,
+                "codex": lambda _cancel: None,
+                "antigravity": quota_reader,
+                "antigravity_cli": history_reader,
+                "claude_history": lambda _cancel: None,
+                "codex_history": lambda _cancel: None,
+            }
+        ),
+    )
+    monkeypatch.setattr(web._SourceService, "_identity_readers", staticmethod(lambda: {}))
+    service = web._SourceService(tmp_path)
+    try:
+        assert quota_called.wait(1)
+        assert history_called.wait(1)
+        deadline = time.monotonic() + 1
+        while time.monotonic() < deadline:
+            snapshot = service.get_snapshot()["sources"]
+            if (
+                snapshot["antigravity"]["status"] == "rate_limited"
+                and snapshot["antigravity_cli"]["status"] == "no_local_data"
+            ):
+                break
+            time.sleep(0.005)
+        assert snapshot["antigravity"]["status"] == "rate_limited"
+        assert snapshot["antigravity_cli"]["status"] == "no_local_data"
+    finally:
+        service.close()
 
 
 @pytest.mark.parametrize("source_name", ["claude", "codex", "antigravity_cli"])
@@ -1335,13 +1560,16 @@ def test_codex_conflicting_session_stays_unknown_through_api_and_hud(tmp_path, m
             "input_tokens": None,
             "output_tokens": None,
         }
-        assert "parcial" in hud.codex_status.text()
-        assert "entrada —" in hud.codex_status.text()
-        assert "saída —" in hud.codex_status.text()
-        assert "7" not in hud.codex_status.text()
-        assert "3" not in hud.codex_status.text()
-        assert "10" not in hud.codex_status.text()
-        assert "90" not in hud.codex_status.text()
+        assert hud._payloads["codex"]["history"]["coverage_partial"] is True
+        assert hud.codex_status.text() == "Estado desconhecido"
+        hud_text = hud.codex_status.text() + hud.codex_status.toolTip()
+        assert "parcial" in hud_text.lower()
+        assert "entrada —" in hud_text
+        assert "saída —" in hud_text
+        assert all(
+            token not in hud_text
+            for token in ("entrada 7", "saída 3", "entrada 10", "saída 4", "entrada 90", "saída 9")
+        )
         assert "SYNTHETIC_SHARED_SESSION" not in json.dumps(api)
         assert "SYNTHETIC_INDEPENDENT_SESSION" not in json.dumps(api)
     finally:

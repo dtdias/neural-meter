@@ -1583,9 +1583,11 @@ def test_service_http_and_hud_share_three_opted_in_history_snapshots(qapp, tmp_p
         assert api["sources"]["claude_history"]["totals"]["input_tokens"] == 10
         assert api["sources"]["codex_history"]["totals"]["input_tokens"] == 20
         assert api["sources"]["antigravity_cli"]["totals"]["input_tokens"] == 6
-        assert "entrada 10" in hud.cli_status.text()
-        assert "entrada 20" in hud.codex_status.text()
-        assert "6 entrada" in hud.antigravity_cli_status.text()
+        assert "entrada 10" in hud.cli_status.toolTip()
+        assert "entrada 20" in hud.codex_status.toolTip()
+        assert hud._payloads["antigravity_cli"]["totals"]["input_tokens"] == 6
+        assert "6 entrada" not in hud.antigravity_status.text()
+        assert "6 entrada" not in hud.antigravity_status.toolTip()
         assert forbidden_calls == []
         assert settings_path.read_bytes() == original_settings_bytes
     finally:

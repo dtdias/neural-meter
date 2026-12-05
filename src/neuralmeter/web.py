@@ -23,10 +23,12 @@ _DATETIME_TYPE = datetime
 CLI_SOURCES = ("claude", "codex", "antigravity_cli")
 HISTORY_SOURCES = ("claude_history", "codex_history")
 SOURCES = (*CLI_SOURCES, *HISTORY_SOURCES, "antigravity")
+_WORKER_SOURCES = tuple(source for source in SOURCES if source != "antigravity_cli")
 CONSENT_KEYS = {
     "claude": "claude_cli_enabled",
     "codex": "codex_cli_enabled",
     "antigravity_cli": "antigravity_cli_usage_enabled",
+    "antigravity_auto": "antigravity_auto_enabled",
     "claude_history": "claude_cli_usage_enabled",
     "codex_history": "codex_cli_usage_enabled",
     "antigravity": "antigravity_enabled",
@@ -50,7 +52,7 @@ _STATUS_LABELS = {
     "unknown": "Desconhecido",
     "authenticated": "Sessão autenticada",
     "not_checked": "Não verificada",
-    "ide_not_found": "IDE não detectado",
+    "ide_not_found": "Serviço local não detectado",
     "server_not_found": "Serviço local não detectado",
     "quota_unsupported": "Quota ainda não suportada",
     "discovery_unavailable": "Descoberta indisponível",
@@ -318,9 +320,17 @@ def _codex_dto(value) -> dict:
         scope = item.scope if item.scope in {"primary", "secondary"} else None
         if scope is None:
             continue
+        window_minutes = getattr(item, "window_minutes", None)
+        if (
+            isinstance(window_minutes, bool)
+            or not isinstance(window_minutes, int)
+            or not 1 <= window_minutes <= 525600
+        ):
+            window_minutes = None
         windows.append(
             {
                 "label": "Principal" if scope == "primary" else "Secundária",
+                "window_minutes": window_minutes,
                 **_quota_window(item.percent, item.reset_at, now),
             }
         )
@@ -347,6 +357,7 @@ def _antigravity_dto(value) -> dict:
         bucket_id = re.sub(r"[^a-z0-9_-]", "", str(item.bucket_id).casefold())[:48]
         window = re.sub(r"[^a-z0-9_-]", "", str(item.window).casefold())[:24]
         quota = _quota_window(item.used_percent, item.reset_at, now)
+        window_minutes = {"5h": 300, "weekly": 10080}.get(window)
         buckets.append(
             {
                 "bucket_id": bucket_id or "unknown",
@@ -354,6 +365,7 @@ def _antigravity_dto(value) -> dict:
                 "window": window or "unknown",
                 "used_percent": quota["percent"],
                 "reset_at": quota["reset_at"],
+                "window_minutes": window_minutes,
             }
         )
         quotas.append(
@@ -387,6 +399,33 @@ class _SourceRead:
     account_identity: str | None = None
     identity_epoch: int = 0
     snapshot_epoch: int | None = None
+    related_snapshot_epoch: int | None = None
+
+
+@dataclass(frozen=True)
+class _AntigravityRead:
+    quota: object
+    history: dict
+
+    @property
+    def status(self):
+        return (
+            self.quota.get("status", "unknown")
+            if isinstance(self.quota, dict)
+            else getattr(self.quota, "status", "unknown")
+        )
+
+    @property
+    def retry_after(self):
+        return (
+            self.quota.get("retry_after")
+            if isinstance(self.quota, dict)
+            else getattr(self.quota, "retry_after", None)
+        )
+
+    @property
+    def identity(self):
+        return getattr(self.quota, "identity", None)
 
 
 def _private_fingerprint(value: object) -> str | None:
@@ -504,6 +543,7 @@ class _OwnedSource:
         observe_identity=None,
         monotonic=None,
         snapshot_epoch_reader=None,
+        related_snapshot_epoch_reader=None,
     ):
         self.source = source
         self.reader = reader
@@ -513,6 +553,7 @@ class _OwnedSource:
         self.interval = interval
         self.monotonic = monotonic or time.monotonic
         self.snapshot_epoch_reader = snapshot_epoch_reader
+        self.related_snapshot_epoch_reader = related_snapshot_epoch_reader
         self.condition = threading.Condition()
         self.enabled = False
         self.generation = 0
@@ -528,11 +569,15 @@ class _OwnedSource:
         self.thread.start()
 
     def set_enabled(self, enabled: bool) -> int:
+        return self.reconfigure(enabled)
+
+    def reconfigure(self, enabled: bool, *, force: bool = False) -> int:
         with self.condition:
-            if self.enabled == enabled:
+            if self.enabled == enabled and not force:
                 return self.generation
             self.generation += 1
             self.enabled = enabled
+            self.cancel_event.set()
             if enabled:
                 # New generation owns new event; old in-flight reader keeps cancelled event.
                 self.cancel_event = threading.Event()
@@ -596,9 +641,12 @@ class _OwnedSource:
             identity_after: str | None = None
             identity_epoch = 0
             snapshot_epoch = None
+            related_snapshot_epoch = None
             try:
                 if self.snapshot_epoch_reader is not None:
                     snapshot_epoch = self.snapshot_epoch_reader()
+                if self.related_snapshot_epoch_reader is not None:
+                    related_snapshot_epoch = self.related_snapshot_epoch_reader()
                 if self.identity_reader is not None:
                     identity_before = _private_fingerprint(self.identity_reader())
                     identity_epoch = self.observe_identity(self.source, identity_before, generation)
@@ -623,7 +671,14 @@ class _OwnedSource:
                 elif self.source == "codex":
                     dto = _codex_dto(result)
                 elif self.source == "antigravity":
-                    dto = _antigravity_dto(result)
+                    dto = (
+                        {
+                            "quota": _antigravity_dto(result.quota),
+                            "history": _history_dto(result.history),
+                        }
+                        if isinstance(result, _AntigravityRead)
+                        else _antigravity_dto(result)
+                    )
                 elif self.source in HISTORY_SOURCES:
                     dto = _history_dto(result)
                 else:
@@ -662,6 +717,7 @@ class _OwnedSource:
                             _private_fingerprint(getattr(result, "identity", None)),
                             identity_epoch,
                             snapshot_epoch,
+                            related_snapshot_epoch,
                         ),
                         generation,
                     )
@@ -711,29 +767,42 @@ class _SourceService:
         self.identity_initialized = {source: False for source in SOURCES}
         self.account_identities: dict[str, str | None] = {source: None for source in SOURCES}
         self.identity_readers = self._identity_readers()
+        antigravity_identity = self.identity_readers.get("antigravity")
+        if antigravity_identity is not None:
+            self.identity_readers["antigravity"] = lambda: (
+                antigravity_identity() if self._agy_quota_authorized() else None
+            )
         self.identity_stop = threading.Event()
         self.workers: dict[str, _OwnedSource] = {}
         self.closed = False
         self.identity_thread: threading.Thread | None = None
         readers = self._readers()
-        for source in SOURCES:
+        for source in _WORKER_SOURCES:
             worker = _OwnedSource(
                 source,
-                readers[source],
+                self._antigravity_reader(readers) if source == "antigravity" else readers[source],
                 self._publish,
                 interval=SOURCE_POLL_INTERVAL_SECONDS,
                 identity_reader=self.identity_readers.get(source),
                 observe_identity=self._observe_identity,
                 monotonic=self.monotonic,
                 snapshot_epoch_reader=lambda name=source: self._read_snapshot_epoch(name),
+                related_snapshot_epoch_reader=(
+                    (lambda: self._read_snapshot_epoch("antigravity_cli"))
+                    if source == "antigravity"
+                    else None
+                ),
             )
             self.workers[source] = worker
+        self.workers["antigravity_cli"] = self.workers["antigravity"]
         try:
-            for worker in self.workers.values():
+            for worker in dict.fromkeys(self.workers.values()):
                 worker.start()
             # Restore literal persisted opt-ins once, without rewriting settings.
-            for source, key in CONSENT_KEYS.items():
-                if self.settings.get(key) is True:
+            for source in CONSENT_KEYS:
+                if source == "antigravity" and "antigravity_auto_enabled" in self.settings:
+                    continue
+                if self._consent_enabled(source):
                     self.set_consent(source, True, persist=False)
             self.identity_thread = threading.Thread(
                 target=self._identity_monitor, name="neuralmeter-identity", daemon=False
@@ -742,9 +811,9 @@ class _SourceService:
         except BaseException:
             self.closed = True
             self.identity_stop.set()
-            for worker in self.workers.values():
+            for worker in dict.fromkeys(self.workers.values()):
                 worker.close()
-            for worker in self.workers.values():
+            for worker in dict.fromkeys(self.workers.values()):
                 if worker.thread.ident is not None:
                     worker.thread.join()
             if self.identity_thread is not None and self.identity_thread.ident is not None:
@@ -788,6 +857,52 @@ class _SourceService:
             "codex_history": codex_history,
             "antigravity": antigravity,
         }
+
+    def _agy_quota_authorized(self) -> bool:
+        if "antigravity_auto_enabled" in self.settings:
+            return self.settings.get("antigravity_auto_enabled") is True
+        return self.settings.get("antigravity_enabled") is True
+
+    def _agy_history_authorized(self) -> bool:
+        if (
+            "antigravity_auto_enabled" in self.settings
+            and self.settings.get("antigravity_auto_enabled") is not True
+        ):
+            return False
+        return self.settings.get("antigravity_cli_usage_enabled") is True
+
+    def _agy_worker_authorized(self) -> bool:
+        return self._agy_quota_authorized() or self._agy_history_authorized()
+
+    def _consent_enabled(self, source: str) -> bool:
+        if source == "antigravity_auto":
+            return self.settings.get("antigravity_auto_enabled") is True
+        if source == "antigravity":
+            return self._agy_quota_authorized()
+        if source == "antigravity_cli":
+            return self._agy_history_authorized()
+        return self.settings.get(CONSENT_KEYS[source]) is True
+
+    def _antigravity_reader(self, readers: dict[str, object]):
+        def read(cancel_event):
+            try:
+                quota = (
+                    readers["antigravity"](cancel_event)
+                    if self._agy_quota_authorized()
+                    else {"status": "consent_required"}
+                )
+            except Exception:
+                quota = {"status": "request_failed"}
+            if self._agy_history_authorized() and not cancel_event.is_set():
+                try:
+                    history = readers["antigravity_cli"](cancel_event)
+                except Exception:
+                    history = {"status": "request_failed", "models": [], "periods": {}}
+            else:
+                history = {"status": "not_connected", "models": [], "periods": {}}
+            return _AntigravityRead(quota, history)
+
+        return read
 
     @staticmethod
     def _identity_readers() -> dict[str, object]:
@@ -883,6 +998,18 @@ class _SourceService:
                     }
                 )
                 self.snapshot_observed_mono[source] = None
+                if source == "antigravity":
+                    history = self.snapshot["sources"]["antigravity_cli"]
+                    _clear_source_payload(history)
+                    history.update(
+                        {
+                            "status": "unknown",
+                            "status_label": _status_label("unknown"),
+                            "auth_status": "unknown",
+                        }
+                    )
+                    self.snapshot_observed_mono["antigravity_cli"] = None
+                    self.snapshot_epochs["antigravity_cli"] += 1
             else:
                 self.identity_baselines[source] = identity
             return self.identity_epochs[source]
@@ -906,12 +1033,23 @@ class _SourceService:
         dto = read.value
         if not isinstance(dto, dict):
             return
+        history_dto = None
+        if source == "antigravity" and set(dto) == {"quota", "history"}:
+            history_dto = dto["history"]
+            dto = dto["quota"]
+            dto["consent"] = self._agy_quota_authorized()
         worker = self.workers[source]
         with worker.condition:
             current_worker = worker.enabled and worker.generation == generation
         if not current_worker:
             return
         with self.snapshot_lock:
+            if (
+                source == "antigravity"
+                and read.related_snapshot_epoch is not None
+                and read.related_snapshot_epoch != self.snapshot_epochs["antigravity_cli"]
+            ):
+                history_dto = None
             if (
                 self.closed
                 or self.generations[source] != generation
@@ -934,9 +1072,27 @@ class _SourceService:
                             "auth_status": "unknown",
                         }
                     )
+                    if source == "antigravity":
+                        history = self.snapshot["sources"]["antigravity_cli"]
+                        _clear_source_payload(history)
+                        history.update(
+                            {
+                                "status": "unknown",
+                                "status_label": _status_label("unknown"),
+                                "auth_status": "unknown",
+                            }
+                        )
+                        self.snapshot_observed_mono["antigravity_cli"] = None
+                        self.snapshot_epochs["antigravity_cli"] += 1
+                        history_dto = None
                 self.account_identities[source] = read.account_identity
             if dto.get("status") == "identity_changed":
                 _clear_source_payload(self.snapshot["sources"][source])
+                if source == "antigravity":
+                    _clear_source_payload(self.snapshot["sources"]["antigravity_cli"])
+                    self.snapshot_observed_mono["antigravity_cli"] = None
+                    self.snapshot_epochs["antigravity_cli"] += 1
+                    history_dto = None
                 dto = {
                     **dto,
                     **_empty_source_payload(),
@@ -972,6 +1128,34 @@ class _SourceService:
             elif dto.get("status") not in {"unknown", "identity_changed"}:
                 self.snapshot_observed_mono[source] = self.monotonic()
             self.snapshot["sources"][source].update(dto)
+            if isinstance(history_dto, dict):
+                history_source = "antigravity_cli"
+                history_source_dto = dict(history_dto)
+                history_source_dto["consent"] = self._agy_history_authorized()
+                history_data = history_source_dto.get("status") in {"available", "partial"}
+                observed_text = history_source_dto.get("observed_at")
+                if observed_text is not None:
+                    try:
+                        observed_dt = datetime.fromisoformat(observed_text.replace("Z", "+00:00"))
+                        history_data = (
+                            history_data
+                            and observed_dt.tzinfo is not None
+                            and observed_dt <= datetime.now(UTC)
+                        )
+                    except (AttributeError, ValueError):
+                        history_data = False
+                if not history_data:
+                    _clear_source_payload(self.snapshot["sources"][history_source])
+                    history_source_dto = {
+                        **history_source_dto,
+                        **_empty_source_payload(),
+                    }
+                    if not isinstance(history_source_dto.get("auth_status"), str):
+                        history_source_dto["auth_status"] = "unknown"
+                    self.snapshot_observed_mono[history_source] = None
+                else:
+                    self.snapshot_observed_mono[history_source] = self.monotonic()
+                self.snapshot["sources"][history_source].update(history_source_dto)
 
     def set_consent(self, source: str, enabled: bool, persist: bool = True) -> None:
         if source not in CONSENT_KEYS or type(enabled) is not bool:
@@ -979,8 +1163,78 @@ class _SourceService:
         with self.settings_lock:
             if self.closed:
                 raise RuntimeError("service closed")
+            if source in {"antigravity", "antigravity_cli", "antigravity_auto"}:
+                if source == "antigravity" and "antigravity_auto_enabled" in self.settings:
+                    raise RuntimeError("Antigravity legacy consent replaced")
+                updates = (
+                    {
+                        "antigravity_auto_enabled": enabled,
+                        "antigravity_enabled": enabled,
+                    }
+                    if source == "antigravity_auto"
+                    else {CONSENT_KEYS[source]: enabled}
+                )
+                if (
+                    source == "antigravity_cli"
+                    and enabled
+                    and (
+                        "antigravity_auto_enabled" in self.settings
+                        and self.settings.get("antigravity_auto_enabled") is not True
+                    )
+                ):
+                    raise RuntimeError("Antigravity unified consent is disabled")
+                currently_enabled = self._consent_enabled(source)
+                settings_changed = any(
+                    self.settings.get(key) is not value for key, value in updates.items()
+                )
+                if persist and settings_changed:
+                    from neuralmeter.ui.settings import update_settings
+
+                    self.settings = update_settings(updates, self.data_dir / "settings.json")
+                worker = self.workers["antigravity"]
+                if (
+                    currently_enabled == enabled
+                    and worker.is_enabled() == self._agy_worker_authorized()
+                    and not settings_changed
+                ):
+                    return
+                worker_enabled = self._agy_worker_authorized()
+                with self.snapshot_lock:
+                    if source == "antigravity_auto":
+                        targets = ("antigravity", "antigravity_cli")
+                    else:
+                        targets = (source,)
+                    for target in targets:
+                        consent = self._consent_enabled(target)
+                        current = self.snapshot["sources"][target]
+                        current["consent"] = consent
+                        if not consent:
+                            clear = _new_snapshot()["sources"][target]
+                            clear.update(
+                                {
+                                    "consent": False,
+                                    "status": "not_connected",
+                                    "status_label": _status_label("not_connected"),
+                                }
+                            )
+                            self.snapshot["sources"][target] = clear
+                            self.snapshot_observed_mono[target] = None
+                        else:
+                            _clear_source_payload(current)
+                            current.update(
+                                {
+                                    "consent": True,
+                                    "status": "unknown",
+                                    "status_label": "Consultando fonte",
+                                    "auth_status": "unknown",
+                                }
+                            )
+                    generation = worker.reconfigure(worker_enabled, force=True)
+                    self.generations["antigravity"] = generation
+                    self.generations["antigravity_cli"] = generation
+                return
             worker = self.workers[source]
-            currently_enabled = self.settings.get(CONSENT_KEYS[source]) is True
+            currently_enabled = self._consent_enabled(source)
             with worker.condition:
                 runtime_enabled = worker.enabled
             if currently_enabled == enabled and runtime_enabled == enabled:
@@ -1027,7 +1281,7 @@ class _SourceService:
 
     def refresh(self, source: str) -> bool:
         if source == "all":
-            accepted = [self.workers[name].refresh() for name in SOURCES]
+            accepted = [worker.refresh() for worker in dict.fromkeys(self.workers.values())]
             return any(accepted)
         if source not in SOURCES:
             return False
@@ -1048,7 +1302,7 @@ class _SourceService:
                         self.snapshot_epochs[source] += 1
                 result = json.loads(json.dumps(self.snapshot, ensure_ascii=False))
             for source in SOURCES:
-                consent = self.settings.get(CONSENT_KEYS[source]) is True
+                consent = self._consent_enabled(source)
                 result["sources"][source]["consent"] = consent
             return result
 
@@ -1058,9 +1312,9 @@ class _SourceService:
                 return
             self.closed = True
             self.identity_stop.set()
-            for worker in self.workers.values():
+            for worker in dict.fromkeys(self.workers.values()):
                 worker.close()
-        for worker in self.workers.values():
+        for worker in dict.fromkeys(self.workers.values()):
             worker.thread.join()
         if self.identity_thread is not None and self.identity_thread.ident is not None:
             self.identity_thread.join()

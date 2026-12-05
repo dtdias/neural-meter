@@ -1,5 +1,5 @@
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from PySide6.QtWidgets import QLabel
 
@@ -82,7 +82,7 @@ def test_menu_order(qapp):
         "-",
         "Conectar Claude CLI",
         "Conectar Codex CLI",
-        "Conectar Antigravity (experimental)",
+        "Conectar Antigravity",
         "-",
         "Quotas exibidas…",
         "-",
@@ -206,9 +206,10 @@ def test_tray_opt_in_worker_snapshot_reaches_separate_hud_then_disconnects(qapp)
         if pollers:
             pollers.pop().stop()
         if enabled:
+            reset_at = datetime.now(UTC) + timedelta(minutes=30)
             snapshot = CliSnapshot(
                 "available",
-                QuotaWindow(52, None),
+                QuotaWindow(52, reset_at),
                 QuotaWindow(None, None),
                 datetime.now(UTC),
             )
@@ -218,7 +219,10 @@ def test_tray_opt_in_worker_snapshot_reaches_separate_hud_then_disconnects(qapp)
                     {
                         "status": result.status,
                         "observed_at": result.observed_at,
-                        "five_hour": {"percent": result.five_hour.percent, "reset_at": None},
+                        "five_hour": {
+                            "percent": result.five_hour.percent,
+                            "reset_at": result.five_hour.reset_at,
+                        },
                     },
                 ),
                 fetch=lambda: snapshot,
@@ -232,13 +236,13 @@ def test_tray_opt_in_worker_snapshot_reaches_separate_hud_then_disconnects(qapp)
     hud.set_quota_visibility({key: key == "claude_cli_5h" for key in hud._quota_visibility})
     tray.act_cli.setChecked(True)
     deadline = time.monotonic() + 2
-    while "52%" not in hud.cli_status.text() and time.monotonic() < deadline:
+    while hud._quota_rows["claude"][0].value.text() != "52% usado" and time.monotonic() < deadline:
         qapp.processEvents()
         time.sleep(0.005)
-    assert "52%" in hud.cli_status.text()
+    assert hud._quota_rows["claude"][0].value.text() == "52% usado"
     assert not hasattr(hud, "rows")
     tray.act_cli.setChecked(False)
-    assert "desconectado" in hud.cli_status.text()
+    assert "desconectado" in hud.cli_status.text().lower()
 
 
 def test_codex_tray_opt_in_worker_snapshot_stays_codex_work(qapp):
@@ -252,8 +256,11 @@ def test_codex_tray_opt_in_worker_snapshot_stays_codex_work(qapp):
         if pollers:
             pollers.pop().stop()
         if enabled:
+            reset_at = datetime.now(UTC) + timedelta(minutes=30)
             snapshot = CodexSnapshot(
-                "available", (CodexWindow("primary", 47, None),), datetime.now(UTC)
+                "available",
+                (CodexWindow("primary", 47, reset_at, window_minutes=300),),
+                datetime.now(UTC),
             )
             poller = QuotaPoller(
                 lambda result: bridge.updated.emit(
@@ -261,7 +268,12 @@ def test_codex_tray_opt_in_worker_snapshot_stays_codex_work(qapp):
                     {
                         "status": result.status,
                         "windows": [
-                            {"scope": row.scope, "percent": row.percent, "reset_at": row.reset_at}
+                            {
+                                "scope": row.scope,
+                                "percent": row.percent,
+                                "reset_at": row.reset_at,
+                                "window_minutes": row.window_minutes,
+                            }
                             for row in result.windows
                         ],
                     },
@@ -276,14 +288,14 @@ def test_codex_tray_opt_in_worker_snapshot_stays_codex_work(qapp):
     tray = build_tray(hud, lambda: None, on_codex_changed=toggle)
     tray.act_codex.setChecked(True)
     deadline = time.monotonic() + 2
-    while "47%" not in hud.codex_status.text() and time.monotonic() < deadline:
+    while hud._quota_rows["codex"][0].value.text() != "47% usado" and time.monotonic() < deadline:
         qapp.processEvents()
         time.sleep(0.005)
-    assert "Codex CLI:" in hud.codex_status.text()
-    assert "primary: 47% usado" in hud.codex_status.text()
+    assert hud.codex_status.text() == "Conectado"
+    assert "primary 300m: 47% usado" in hud.codex_status.toolTip()
     assert "ChatGPT" not in hud.codex_status.text()
     tray.act_codex.setChecked(False)
-    assert "não conectado" in hud.codex_status.text()
+    assert "não conectado" in hud.codex_status.text().lower()
 
 
 def test_autostart_toggle_and_revert(qapp, monkeypatch):

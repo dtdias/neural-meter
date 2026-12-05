@@ -38,13 +38,13 @@
         </section>
         <section id="source-cards" class="source-grid" aria-live="polite" aria-busy="true"></section>
         <section id="models" class="usage-panel">
-          <div class="section-head"><div><p id="history-source-label" class="eyebrow">ANTIGRAVITY CLI · HISTÓRICO LOCAL</p><h2>Consumo por modelo</h2></div>
+          <div class="section-head"><div><p id="history-source-label" class="eyebrow">ANTIGRAVITY · HISTÓRICO LOCAL</p><h2>Consumo por modelo</h2></div>
             <div class="history-controls">
               <label class="period-control" for="history-source">Histórico local
                 <select id="history-source" aria-label="Fonte do histórico local">
                   <option value="claude_history">Claude Code</option>
                   <option value="codex_history">Codex CLI</option>
-                  <option value="antigravity_cli" selected>Antigravity CLI</option>
+                  <option value="antigravity_cli" selected>Antigravity · histórico local</option>
                 </select>
               </label>
               <label class="period-control" for="period">Período
@@ -61,7 +61,9 @@
         </section>
         <section id="sources" class="privacy-panel">
           <div><p class="eyebrow">VOCÊ NO CONTROLE</p><h2>Leitura local opcional</h2>
-            <p>Autorize quotas e históricos separadamente. Claude e Codex leem somente contadores e metadados allowlisted nos layouts locais conhecidos; não consultam auth, prompts, respostas ou ferramentas. Antigravity CLI mantém estimativas locais por caracteres. Nada é enviado ou persistido.</p>
+            <p>Autorize quotas e históricos separadamente. Claude e Codex leem somente contadores e metadados allowlisted nos layouts locais conhecidos; não consultam auth, prompts, respostas ou ferramentas. Antigravity usa uma seleção de quota única; CLI quota permanece indisponível até contrato local seguro. Histórico Antigravity exige consentimento separado.</p>
+            <p>Antigravity: instale CLI manualmente, autentique fora NeuralMeter, autorize fonte e atualize uma vez. Descoberta não autoriza leitura; conexão não garante quota.</p>
+            <p><a href="https://antigravity.google/docs/getting-started/" rel="noopener noreferrer">Instalação CLI oficial</a> · <a href="https://antigravity.google/docs/install/" rel="noopener noreferrer">Autenticação manual</a> · <a href="https://antigravity.google/docs/cli/commands/usage/" rel="noopener noreferrer">Uso e quota CLI</a></p>
           </div>
           <div id="consent-controls" class="consent-list"></div>
         </section>

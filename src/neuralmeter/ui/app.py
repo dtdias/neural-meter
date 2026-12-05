@@ -37,9 +37,9 @@ from neuralmeter.ui.settings import (
     migrate_cli_quota_visibility,
     parse_quota_visibility,
     save_settings,
+    update_settings,
 )
 from neuralmeter.ui.tray import build_tray
-from neuralmeter.web import CONSENT_KEYS, SOURCES
 
 
 def _parse_snapshot_datetime(value) -> datetime | None:
@@ -110,7 +110,7 @@ def _hud_payloads_from_snapshot(snapshot: dict) -> dict[str, dict]:
                 "limit_name": label,
                 "percent": item.get("percent"),
                 "reset_at": _parse_snapshot_datetime(item.get("reset_at")),
-                "window_minutes": None,
+                "window_minutes": item.get("window_minutes"),
             }
         )
     buckets = []
@@ -124,6 +124,7 @@ def _hud_payloads_from_snapshot(snapshot: dict) -> dict[str, dict]:
                 "window": item.get("window"),
                 "used_percent": item.get("used_percent"),
                 "reset_at": _parse_snapshot_datetime(item.get("reset_at")),
+                "window_minutes": item.get("window_minutes"),
             }
         )
     return {
@@ -190,7 +191,11 @@ def run_app(
     bridge = UpdateBridge()
     cli_enabled = bool(settings.get("claude_cli_enabled", False))
     codex_enabled = bool(settings.get("codex_cli_enabled", False))
-    antigravity_enabled = bool(settings.get("antigravity_enabled", False))
+    antigravity_enabled = (
+        settings.get("antigravity_auto_enabled") is True
+        if "antigravity_auto_enabled" in settings
+        else settings.get("antigravity_enabled") is True
+    )
     quota_visibility = parse_quota_visibility(settings.get("quota_visibility"))
     collectors = CollectorLifecycle()
     source_local_identity: dict[str, str | None] = {}
@@ -205,14 +210,14 @@ def run_app(
         action = {
             "claude": tray.act_cli,
             "codex": tray.act_codex,
-            "antigravity": tray.act_antigravity,
+            "antigravity_auto": tray.act_antigravity,
         }[source]
         action.blockSignals(True)
         action.setChecked(enabled)
         labels = {
             "claude": "Claude CLI",
             "codex": "Codex CLI",
-            "antigravity": "Antigravity (experimental)",
+            "antigravity_auto": "Antigravity",
         }
         action.setText(f"Desconectar {labels[source]}" if enabled else f"Conectar {labels[source]}")
         action.blockSignals(False)
@@ -353,14 +358,20 @@ def run_app(
             },
         )
         if connections_dialog is not None:
-            connections_dialog.update_status("antigravity", snapshot.status, "unknown")
+            connections_dialog.update_status("antigravity_auto", snapshot.status, "unknown")
 
     def set_antigravity_enabled(value: bool) -> None:
         nonlocal antigravity_enabled
         antigravity_enabled = bool(value)
-        settings["antigravity_enabled"] = antigravity_enabled
-        save_settings(settings)
-        sync_connector("antigravity", antigravity_enabled)
+        settings.update(
+            update_settings(
+                {
+                    "antigravity_auto_enabled": antigravity_enabled,
+                    "antigravity_enabled": antigravity_enabled,
+                }
+            )
+        )
+        sync_connector("antigravity_auto", antigravity_enabled)
         if antigravity_enabled:
             hud.set_antigravity_status({"status": "unknown"})
             start_antigravity_poller()
@@ -441,7 +452,7 @@ def run_app(
         {
             "claude": set_cli_enabled,
             "codex": set_codex_enabled,
-            "antigravity": set_antigravity_enabled,
+            "antigravity_auto": set_antigravity_enabled,
         }[source](enabled)
 
     def refresh_collectors(sources: tuple[str, ...]) -> None:
@@ -449,7 +460,12 @@ def run_app(
             collectors.refresh(source)
 
     connections_dialog = ConnectionsDialog(
-        {"claude": cli_enabled, "codex": codex_enabled, "antigravity": antigravity_enabled},
+        {
+            "claude": cli_enabled,
+            "codex": codex_enabled,
+            "antigravity_auto": antigravity_enabled,
+            "antigravity_cli": settings.get("antigravity_cli_usage_enabled") is True,
+        },
         toggle_source,
         hud,
         on_refresh=refresh_collectors,
@@ -567,7 +583,11 @@ def _run_shared_app(argv: list[str] | None, service, dashboard) -> int:
     settings = dict(service.settings)
     cli_enabled = settings.get("claude_cli_enabled") is True
     codex_enabled = settings.get("codex_cli_enabled") is True
-    antigravity_enabled = settings.get("antigravity_enabled") is True
+    antigravity_enabled = (
+        settings.get("antigravity_auto_enabled") is True
+        if "antigravity_auto_enabled" in settings
+        else settings.get("antigravity_enabled") is True
+    )
     quota_visibility = parse_quota_visibility(settings.get("quota_visibility"))
     tray_ok = QSystemTrayIcon.isSystemTrayAvailable()
     tray = None
@@ -635,7 +655,11 @@ def _run_shared_app(argv: list[str] | None, service, dashboard) -> int:
             service.set_consent(source, bool(enabled))
         except (OSError, RuntimeError):
             report_settings_error()
-            sync_consent_widgets(source, service.settings.get(CONSENT_KEYS[source]) is True)
+            snapshot_source = "antigravity" if source == "antigravity_auto" else source
+            sync_consent_widgets(
+                source,
+                service.get_snapshot()["sources"][snapshot_source]["consent"] is True,
+            )
 
     def refresh_sources(sources: tuple[str, ...]) -> None:
         for source in sources:
@@ -649,10 +673,14 @@ def _run_shared_app(argv: list[str] | None, service, dashboard) -> int:
                 data.get("version"),
             )
 
+    def open_dashboard() -> None:
+        if dashboard is not None:
+            webbrowser.open(dashboard.url)
+
     enabled_sources = {
         "claude": cli_enabled,
         "codex": codex_enabled,
-        "antigravity": antigravity_enabled,
+        "antigravity_auto": antigravity_enabled,
         "antigravity_cli": settings.get("antigravity_cli_usage_enabled") is True,
         "claude_history": settings.get("claude_cli_usage_enabled") is True,
         "codex_history": settings.get("codex_cli_usage_enabled") is True,
@@ -663,15 +691,17 @@ def _run_shared_app(argv: list[str] | None, service, dashboard) -> int:
         hud,
         on_refresh=refresh_sources,
         on_discovered=on_discovered,
+        on_open_dashboard=open_dashboard if dashboard is not None else None,
     )
     hud.set_connections_callback(connections_dialog.show)
+    hud.set_dashboard_callback(open_dashboard if dashboard is not None else None)
 
     def sync_consent_widgets(source: str, enabled: bool) -> None:
         connections_dialog.set_enabled(source, enabled)
         action = {
             "claude": getattr(tray, "act_cli", None),
             "codex": getattr(tray, "act_codex", None),
-            "antigravity": getattr(tray, "act_antigravity", None),
+            "antigravity_auto": getattr(tray, "act_antigravity", None),
         }.get(source)
         if action is None:
             return
@@ -680,7 +710,7 @@ def _run_shared_app(argv: list[str] | None, service, dashboard) -> int:
         label = {
             "claude": "Claude CLI",
             "codex": "Codex CLI",
-            "antigravity": "Antigravity (experimental)",
+            "antigravity_auto": "Antigravity",
         }[source]
         action.setText(f"Desconectar {label}" if enabled else f"Conectar {label}")
         action.blockSignals(False)
@@ -690,8 +720,16 @@ def _run_shared_app(argv: list[str] | None, service, dashboard) -> int:
         if snapshot == snapshot_tick.last_snapshot:
             return
         snapshot_tick.last_snapshot = snapshot
-        for source in SOURCES:
-            sync_consent_widgets(source, snapshot["sources"][source]["consent"] is True)
+        for source in (
+            "claude",
+            "codex",
+            "antigravity_auto",
+            "antigravity_cli",
+            "claude_history",
+            "codex_history",
+        ):
+            snapshot_source = "antigravity" if source == "antigravity_auto" else source
+            sync_consent_widgets(source, snapshot["sources"][snapshot_source]["consent"] is True)
         auth_labels = {
             "Sessão autenticada": "authenticated",
             "Sessão não autenticada": "not_authenticated",
@@ -702,11 +740,13 @@ def _run_shared_app(argv: list[str] | None, service, dashboard) -> int:
         for source in (
             "claude",
             "codex",
-            "antigravity",
+            "antigravity_auto",
             "claude_history",
             "codex_history",
+            "antigravity_cli",
         ):
-            state = snapshot["sources"][source]
+            snapshot_source = "antigravity" if source == "antigravity_auto" else source
+            state = snapshot["sources"][snapshot_source]
             connections_dialog.update_status(
                 source,
                 state["status"],
@@ -716,7 +756,6 @@ def _run_shared_app(argv: list[str] | None, service, dashboard) -> int:
         hud.set_cli_status(payloads["claude"])
         hud.set_codex_status(payloads["codex"])
         hud.set_antigravity_status(payloads["antigravity"])
-        hud.set_antigravity_cli_status(payloads["antigravity_cli"])
 
     snapshot_tick.last_snapshot = None
     snapshot_timer = QTimer(app)
@@ -755,10 +794,6 @@ def _run_shared_app(argv: list[str] | None, service, dashboard) -> int:
         quota_visibility = updated_visibility
         hud.set_quota_visibility(quota_visibility, resize=True)
 
-    def open_dashboard() -> None:
-        if dashboard is not None:
-            webbrowser.open(dashboard.url)
-
     tray = build_tray(
         hud,
         quit_app,
@@ -776,7 +811,7 @@ def _run_shared_app(argv: list[str] | None, service, dashboard) -> int:
         codex_enabled=codex_enabled,
         on_codex_changed=lambda value: toggle_source("codex", value),
         antigravity_enabled=antigravity_enabled,
-        on_antigravity_changed=lambda value: toggle_source("antigravity", value),
+        on_antigravity_changed=lambda value: toggle_source("antigravity_auto", value),
         quota_visibility=quota_visibility,
         on_quota_visibility_changed=on_quota_visibility_changed,
         on_open_dashboard=open_dashboard if dashboard is not None else None,

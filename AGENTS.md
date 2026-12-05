@@ -2,7 +2,7 @@
 
 ## Escopo de produto vigente (2026-12-02)
 - Execução normal abre Dashboard local em navegador e HUD/tray simultaneamente. Ambos usam um único `LocalSourceService`: Dashboard por HTTP em `127.0.0.1`; HUD por adaptador em processo sobre snapshot sanitizado. Sem coletores, monitores de identidade ou fontes de quota duplicados.
-- Fontes CLI: Claude Code, Codex CLI e Antigravity CLI (histórico local, opt-in). Antigravity IDE permanece fonte separada, experimental e opt-in. Sem extensão/MV3/WebSocket, coleta de conversas/browser ou bind LAN; release notes antigas são histórico e não devem ser reescritas.
+- Fontes públicas: Claude Code, Codex CLI e conexão única Antigravity. Adapters locais Antigravity mantêm capacidades internas distintas; histórico local opcional permanece opt-in separado, nested em Conexões. UI principal não expõe modalidade IDE/CLI como conexões separadas. Sem extensão/MV3/WebSocket, coleta de conversas/browser ou bind LAN; release notes antigas são histórico e não devem ser reescritas.
 - Ambas as interfaces mostram o mesmo estado de fontes e consentimentos. Descoberta local não autoriza coleta. Consentimento explícito opt-in persiste por fonte. Preferências visuais e abertura/visibilidade de interface não habilitam coleta.
 - Proibidos: prompt/inferência, login/refresh, browser endpoints, setup automático, edição de config/transcripts de provider, varredura de portas e encerramento de processos do usuário. App persiste somente próprio consentimento opt-in e preferências visuais, preservando demais settings.
 - Auth, instalação, consentimento e disponibilidade de quota são estados distintos. Startup restaura somente opt-ins persistidos `True` literal sem regravar settings; opt-ins falsos/inválidos nunca sondam identidade nem readers. Refresh respeita intervalo mínimo por fonte e `Retry-After`; recusa distingue cooldown de falta de opt-in. TTL, falha, troca de identidade e desconexão limpam todos os campos públicos de quota/uso; ausência permanece unknown, nunca `0%`.
@@ -52,7 +52,7 @@
 - Console Windows: se `—` falhar na saída, definir `$env:PYTHONIOENCODING="utf-8"`.
 
 ## Restrições do produto que agentes erram
-- Claude quota: session OAuth local existente; allowlisted GET quota; sem login/refresh. Codex: official app-server read-only com `refreshToken:false`; sem raw auth JSON. Antigravity IDE quota permanece opcional/experimental, sem port scan. Antigravity CLI history reader separado, consentido, limitado a transcript roots/layouts allowlisted, sem salvar conteúdo.
+- Claude quota: session OAuth local existente; allowlisted GET quota; sem login/refresh. Codex: official app-server read-only com `refreshToken:false`; sem raw auth JSON. Antigravity quota usa adapter local autorizado, sem port scan. CLI documenta `agy usage`, mas segurança contra OAuth refresh/escrita de configuração não comprovada; não executar automaticamente. Histórico local Antigravity permanece opt-in separado, limitado a transcript roots/layouts allowlisted, sem salvar conteúdo.
 - Dados locais. Nunca persistir tokens, snapshots de quota ou identidade bruta. Preservar banco/settings legados; não rodar retenção destrutiva na inicialização CLI-only.
 - Collector workers devem permanecer generation-fenced, owned até finalização, no máximo um ativo por fonte e todos parados/joined no shutdown. Não matar processo de CLI/IDE do usuário.
 - Metas de performance se reportam com medida real e escopo; HTTP loopback não prova latência provider nem renderização de navegador.

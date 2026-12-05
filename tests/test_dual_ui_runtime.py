@@ -252,7 +252,7 @@ def test_dashboard_consent_and_hud_disconnect_share_one_service(qapp, tmp_path, 
         source = _wait_for_source(service, "claude", "available")
         assert _snapshot(dashboard)["sources"]["claude"] == source
         hud.set_cli_status(_hud_payloads_from_snapshot(service.get_snapshot())["claude"])
-        assert "42% usado" in hud.cli_status.text()
+        assert hud._quota_rows["claude"][0].value.text() == "42% usado"
 
         dialog = ConnectionsDialog(
             {"claude": True, "codex": False, "antigravity": False, "antigravity_cli": False},
@@ -264,7 +264,7 @@ def test_dashboard_consent_and_hud_disconnect_share_one_service(qapp, tmp_path, 
         hud.set_cli_status(_hud_payloads_from_snapshot(_snapshot(dashboard))["claude"])
         assert cleared["consent"] is False
         assert cleared["quotas"] == []
-        assert "42% usado" not in hud.cli_status.text()
+        assert all("42% usado" not in row.value.text() for row in hud._quota_rows["claude"])
         assert calls["claude"] == 1
         assert service.settings["opacity"] == 80
         persisted = load_settings(tmp_path / "settings.json")
@@ -304,7 +304,7 @@ def test_hud_consent_and_dashboard_disconnect_share_one_service(qapp, tmp_path, 
         source = _wait_for_source(service, "codex", "available")
         assert _snapshot(dashboard)["sources"]["codex"] == source
         hud.set_codex_status(_hud_payloads_from_snapshot(service.get_snapshot())["codex"])
-        assert "61% usado" in hud.codex_status.text()
+        assert hud._quota_rows["codex"][0].value.text() == "61% usado"
 
         _post(
             dashboard,
@@ -317,7 +317,7 @@ def test_hud_consent_and_dashboard_disconnect_share_one_service(qapp, tmp_path, 
         hud.set_codex_status(_hud_payloads_from_snapshot(_snapshot(dashboard))["codex"])
         assert cleared["consent"] is False
         assert cleared["quotas"] == []
-        assert "61% usado" not in hud.codex_status.text()
+        assert all("61% usado" not in row.value.text() for row in hud._quota_rows["codex"])
         assert calls["codex"] == 1
     finally:
         for event in release.values():
@@ -449,6 +449,87 @@ def test_dashboard_consent_updates_shared_hud_dialog_and_tray(qapp, tmp_path, mo
     ]
     assert not dashboard.thread.is_alive()
     assert all(not worker.thread.is_alive() for worker in service.workers.values())
+    assert not service.identity_thread.is_alive()
+
+
+def test_production_dashboard_open_actions_share_existing_url_and_runtime(
+    qapp, tmp_path, monkeypatch
+):
+    from neuralmeter.ui import app as app_module
+
+    service, calls, identity_calls, _entered, release = _instrument_service(monkeypatch, tmp_path)
+    dashboard = web.LocalDashboard(port=0, service=service, owns_service=False)
+    dashboard.start(open_browser=False)
+    opened = []
+    captured = {}
+    failures = []
+    original_dialog = app_module.ConnectionsDialog
+    original_build_tray = app_module.build_tray
+    monkeypatch.setattr(app_module.webbrowser, "open", lambda url: opened.append(url) or True)
+
+    def capture_dialog(*args, **kwargs):
+        captured["dialog"] = original_dialog(*args, **kwargs)
+        return captured["dialog"]
+
+    def click_production_actions():
+        try:
+            hud = captured["hud"]
+            dialog = captured["dialog"]
+            tray = captured["tray"]
+            expected_url = dashboard.url
+
+            hud.dashboard_button.click()
+            assert opened == [expected_url]
+
+            hud.manage_button.click()
+            qapp.processEvents()
+            assert dialog.isVisible()
+            dialog.open_dashboard_button.click()
+            assert opened == [expected_url, expected_url]
+
+            tray.act_dashboard.trigger()
+            assert opened == [expected_url, expected_url, expected_url]
+            assert dashboard.thread.is_alive()
+            assert dashboard.service is service
+            assert dashboard.url.startswith("http://127.0.0.1:")
+            worker_ids = [id(worker) for worker in service.workers.values()]
+            assert len(set(worker_ids)) == len(worker_ids) - 1
+            assert service.workers["antigravity"] is service.workers["antigravity_cli"]
+            assert calls == dict.fromkeys(web.SOURCES, 0)
+            assert identity_calls == dict.fromkeys(web.SOURCES, 0)
+            snapshot = service.get_snapshot()
+            assert all(source["consent"] is False for source in snapshot["sources"].values())
+            tray.act_quit.trigger()
+        except Exception as error:
+            failures.append(repr(error))
+            tray = captured.get("tray")
+            if tray is not None:
+                tray.act_quit.trigger()
+
+    def capture_tray_and_schedule(hud, *args, **kwargs):
+        captured["hud"] = hud
+        captured["tray"] = original_build_tray(hud, *args, **kwargs)
+        QTimer.singleShot(30, click_production_actions)
+        return captured["tray"]
+
+    monkeypatch.setattr(app_module, "ConnectionsDialog", capture_dialog)
+    monkeypatch.setattr(app_module, "build_tray", capture_tray_and_schedule)
+    try:
+        assert run_app([], source_service=service, dashboard=dashboard) == 0
+    finally:
+        for event in release.values():
+            event.set()
+        dialog = captured.get("dialog")
+        if dialog is not None:
+            dialog.shutdown()
+            dialog.close()
+        dashboard.close()
+        service.close()
+
+    assert failures == []
+    assert opened == [dashboard.url] * 3
+    assert not dashboard.thread.is_alive()
+    assert all(not worker.thread.is_alive() for worker in set(service.workers.values()))
     assert not service.identity_thread.is_alive()
 
 

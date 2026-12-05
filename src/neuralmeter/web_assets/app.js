@@ -1,14 +1,13 @@
 const CARD_SOURCES = {
   claude: "Claude Code",
   codex: "Codex CLI",
-  antigravity_cli: "Antigravity CLI",
-  antigravity: "Antigravity IDE (experimental)",
+  antigravity: "Antigravity",
 };
 const CONSENT_SOURCES = {
   claude: { name: "Claude Code", action: "consulta de quota oficial" },
   codex: { name: "Codex CLI", action: "consulta de quota oficial" },
-  antigravity_cli: { name: "Antigravity CLI", action: "leitura de histórico local" },
-  antigravity: { name: "Antigravity IDE (experimental)", action: "consulta de quota experimental" },
+  antigravity_auto: { name: "Antigravity", action: "consulta de quota local" },
+  antigravity_cli: { name: "Antigravity", action: "leitura opcional de histórico local" },
   claude_history: { name: "Claude Code", action: "leitura de histórico local" },
   codex_history: { name: "Codex CLI", action: "leitura de histórico local" },
 };
@@ -84,28 +83,12 @@ function renderCards(data) {
     heading.append(node("h3", "", name), node("span", "status", source.status_label || "Desconhecido"));
     card.append(heading);
 
-    if (id === "antigravity_cli") {
-      const models = selectedModels(source);
-      const input = reportedTotal(models, "input_tokens");
-      const output = reportedTotal(models, "output_tokens");
-      const calcInput = calculatedTotal(models, "calculated_input_tokens");
-      const calcOutput = calculatedTotal(models, "calculated_output_tokens");
-      card.append(node("div", "metric-label", "Tokens de entrada · medidos"));
-      const inputValue = node("div", "metric", number(input));
-      inputValue.append(node("small", "", " medidos"));
-      card.append(inputValue, node("div", "metric-label", "Tokens de saída · medidos"));
-      const outputValue = node("div", "metric", number(output));
-      outputValue.append(node("small", "", " medidos"));
-      card.append(outputValue);
-      if (calcInput || calcOutput) {
-        card.append(node("div", "card-foot", `${number(calcInput, true)} entrada · ${number(calcOutput, true)} saída, aproximados por caracteres`));
-      }
-    } else {
+    {
       const label = id === "claude"
         ? "Quota Claude · janelas oficiais"
         : id === "codex"
           ? "Quota Codex · janelas oficiais"
-          : "Quota Antigravity IDE · experimental";
+          : "Quota Antigravity · janela informada pelo serviço";
       card.append(node("div", "metric-label", label));
       const stack = node("div", "quota-stack");
       for (const quota of source.quotas || []) renderQuota(stack, quota.label, quota);
@@ -114,16 +97,7 @@ function renderCards(data) {
     }
 
     const footer = node("div", "card-foot");
-    if (id === "antigravity_cli") {
-      const discovery = source.discovery_status === "quota_unsupported"
-        ? `CLI detectada${source.version ? ` · versão ${source.version}` : ""}`
-        : source.discovery_status === "discovery_unavailable"
-          ? "descoberta indisponível; tente novamente"
-          : source.discovery_status === "cli_not_installed"
-            ? "CLI não detectada"
-            : "descoberta não executada";
-      footer.textContent = `Histórico local ${source.consent ? "autorizado" : "desativado"} · ${discovery} · quota oficial desconhecida`;
-    } else if (id === "claude" || id === "codex") {
+    if (id === "claude" || id === "codex") {
       const history = data.sources[`${id}_history`] || {};
       const historyState = history.consent
         ? (history.status_label || "Histórico local aguardando leitura")
@@ -131,10 +105,14 @@ function renderCards(data) {
       const type = id === "claude" ? "Claude Code" : "Codex CLI";
       footer.textContent = `${source.consent ? "Quota autorizada" : "Quota desativada"} · ${historyState} · ${type}`;
     } else {
-      const type = id === "antigravity" ? "IDE" : "CLI";
-      const install = source.installed === true ? `${type} detectado` : source.installed === false ? `${type} não detectado` : "Instalação desconhecida";
-      const auth = source.auth_status || "Autenticação desconhecida";
-      footer.textContent = `${install} · ${auth} · ${source.consent ? "Leitura autorizada" : "Opt-in desativado"}`;
+      const installation = source.status === "unknown"
+        ? "Instalação desconhecida"
+        : source.installed === false
+          ? "Fonte local não detectada"
+          : "Fonte local detectada";
+      const authentication = "Identidade de autenticação não exposta pelo serviço";
+      const consentState = source.consent ? "Opt-in salvo" : "Opt-in desativado";
+      footer.textContent = `${installation} · ${authentication} · ${consentState} · ${source.status_label || "Quota desconhecida"}`;
     }
     card.append(footer);
     cards.append(card);
@@ -149,7 +127,7 @@ function renderModels(data) {
   const sourceNames = {
     claude_history: "CLAUDE CODE",
     codex_history: "CODEX CLI",
-    antigravity_cli: "ANTIGRAVITY CLI",
+    antigravity_cli: "ANTIGRAVITY",
   };
   document.querySelector("#history-source-label").textContent = `${sourceNames[sourceId] || "FONTE"} · HISTÓRICO LOCAL`;
   document.querySelector("#input-heading").textContent = sourceId === "claude_history"
@@ -167,7 +145,7 @@ function renderModels(data) {
   const semantics = {
     claude_history: "Contadores de uso Claude por request; entrada reportada exclui cache. Conteúdo textual não é lido.",
     codex_history: "Snapshots cumulativos Codex convertidos em deltas; cache é subconjunto da entrada e raciocínio é subconjunto da saída.",
-    antigravity_cli: "Contagens Antigravity locais; valores derivados de caracteres são aproximações (~), não tokenizer exato.",
+    antigravity_cli: "Histórico local Antigravity; valores derivados de caracteres são aproximações (~), não tokenizer exato.",
   };
   const state = !source.consent
     ? "Consentimento de histórico local desativado."
@@ -233,7 +211,8 @@ function renderConsent(data) {
           await mutate("/api/consent", { source: id, enabled: checkbox.checked });
           await load();
         } catch {
-          checkbox.checked = Boolean(snapshot?.sources[id]?.consent);
+          const snapshotId = id === "antigravity_auto" ? "antigravity" : id;
+          checkbox.checked = Boolean(snapshot?.sources[snapshotId]?.consent);
           notify("Não foi possível salvar autorização.");
         } finally {
           checkbox.disabled = false;
@@ -243,7 +222,8 @@ function renderConsent(data) {
       row.append(label);
       controls.append(row);
     }
-    checkbox.checked = Boolean(data.sources[id]?.consent);
+    const snapshotId = id === "antigravity_auto" ? "antigravity" : id;
+    checkbox.checked = Boolean(data.sources[snapshotId]?.consent);
   }
 }
 

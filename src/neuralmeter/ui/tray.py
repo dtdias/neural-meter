@@ -141,13 +141,11 @@ class TrayController(QSystemTrayIcon):
         self.act_codex.setChecked(bool(codex_enabled))
         self.act_codex.setText("Desconectar Codex CLI" if codex_enabled else "Conectar Codex CLI")
         self.act_codex.toggled.connect(self._on_codex_toggled)
-        self.act_antigravity = self.menu.addAction("Conectar Antigravity (experimental)")
+        self.act_antigravity = self.menu.addAction("Conectar Antigravity")
         self.act_antigravity.setCheckable(True)
         self.act_antigravity.setChecked(bool(antigravity_enabled))
         self.act_antigravity.setText(
-            "Desconectar Antigravity (experimental)"
-            if antigravity_enabled
-            else "Conectar Antigravity (experimental)"
+            "Desconectar Antigravity" if antigravity_enabled else "Conectar Antigravity"
         )
         self.act_antigravity.toggled.connect(self._on_antigravity_toggled)
 
@@ -195,11 +193,7 @@ class TrayController(QSystemTrayIcon):
             self.on_codex_changed(bool(value))
 
     def _on_antigravity_toggled(self, value: bool) -> None:
-        self.act_antigravity.setText(
-            "Desconectar Antigravity (experimental)"
-            if value
-            else "Conectar Antigravity (experimental)"
-        )
+        self.act_antigravity.setText("Desconectar Antigravity" if value else "Conectar Antigravity")
         if self.on_antigravity_changed is not None:
             self.on_antigravity_changed(bool(value))
 
@@ -214,7 +208,7 @@ class TrayController(QSystemTrayIcon):
             available[key] = (
                 f"Codex / Work · {str(window.get('limit_name') or limit_id)[:40]} · {scope}"
             )
-        for bucket in getattr(self.hud, "_antigravity_payload", {}).get("buckets", []):
+        for bucket in self.hud._payloads["antigravity"].get("buckets", []):
             if not isinstance(bucket, dict):
                 continue
             bucket_id = str(bucket.get("bucket_id", ""))[:48].lower()
