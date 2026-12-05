@@ -35,8 +35,7 @@ DPRS = (1, 1.5, 2)
 SOURCE_LABELS = {
     "claude": "Claude Code",
     "codex": "Codex CLI",
-    "antigravity_cli": "Antigravity CLI",
-    "antigravity": "Antigravity IDE (experimental)",
+    "antigravity": "Antigravity",
 }
 PRIVATE_FIXTURE = "synthetic-private-prompt-sentinel-never-display"
 SCREENSHOT_CONTEXT: dict = {}
@@ -1082,6 +1081,7 @@ def main(argv: list[str] | None = None) -> int:
                     "generation": worker.generation,
                     "refresh_requested": worker.refresh_requested,
                     "cooldown_active": worker.rate_limited_until > fixture_clock[0],
+                    "consent": bool(state[name]["consent"]),
                     "status": state[name]["status"],
                     "quota_count": len(state[name]["quotas"]),
                 }
@@ -1104,6 +1104,7 @@ def main(argv: list[str] | None = None) -> int:
     call_counts = {
         "claude": 0,
         "codex": 0,
+        "antigravity_quota": 0,
         "antigravity_cli": 0,
         "claude_history": 0,
         "codex_history": 0,
@@ -1141,6 +1142,8 @@ def main(argv: list[str] | None = None) -> int:
                     "unrelated_legacy_setting": "preserve-me",
                     "claude_cli_enabled": False,
                     "codex_cli_enabled": False,
+                    "antigravity_auto_enabled": False,
+                    "antigravity_enabled": False,
                     "antigravity_cli_usage_enabled": False,
                     "claude_cli_usage_enabled": False,
                     "codex_cli_usage_enabled": False,
@@ -1382,6 +1385,11 @@ def main(argv: list[str] | None = None) -> int:
             )()
             return maybe_block("codex", result)
 
+        def antigravity_quota_reader(_cancel):
+            with fixture_lock:
+                call_counts["antigravity_quota"] += 1
+            return None
+
         def agy_reader(cancel_event):
             with fixture_lock:
                 call_counts["antigravity_cli"] += 1
@@ -1426,10 +1434,10 @@ def main(argv: list[str] | None = None) -> int:
             return {
                 "claude": claude_reader,
                 "codex": codex_reader,
+                "antigravity": antigravity_quota_reader,
                 "antigravity_cli": agy_reader,
                 "claude_history": claude_history_reader,
                 "codex_history": codex_history_reader,
-                "antigravity": lambda _cancel_event: None,
             }
 
         def fake_identity_readers():
@@ -1555,13 +1563,14 @@ def main(argv: list[str] | None = None) -> int:
                       {credentials: 'same-origin'})).json()).sources"""
                 )
                 assert set(initial_sources) == set(SOURCE_LABELS) | {
+                    "antigravity_cli",
                     "claude_history",
                     "codex_history",
                 }
                 _assert_source_cards(page)
                 report["assertions"].append(
                     "opt-in off: no reader/probe; unknown never 0%; source IDs claude, codex, "
-                    "antigravity_cli and antigravity map to 3 CLI cards plus experimental IDE"
+                    "antigravity map to 3 visible cards; CLI history remains separate"
                 )
                 with page.expect_response(
                     lambda response: response.url.endswith("/api/refresh"), timeout=5000
@@ -1824,9 +1833,70 @@ def main(argv: list[str] | None = None) -> int:
                     "Codex synthetic scope labels render; source-specific opt-in only"
                 )
 
-                # AGY parser reads canonical temporary fixture only after its checkbox opt-in.
+                # Quota and local-history consent remain independent for Antigravity.
+                agy_quota_checkbox = page.get_by_label(
+                    "Permitir consulta de quota local: Antigravity"
+                )
+                agy_history_checkbox = page.get_by_label(
+                    "Permitir leitura opcional de histórico local: Antigravity"
+                )
+                assert not agy_quota_checkbox.is_checked()
+                assert not agy_history_checkbox.is_checked()
+                agy_quota_checkbox.check()
+                _wait_until(
+                    lambda: call_counts["antigravity_quota"] == 1,
+                    "synthetic Antigravity quota read",
+                )
+                _wait_until(
+                    lambda: (
+                        not agy_quota_checkbox.is_disabled()
+                        and not agy_history_checkbox.is_disabled()
+                    ),
+                    "Antigravity consent controls settle",
+                )
+                agy_snapshot = dashboard.service.get_snapshot()["sources"]
+                agy_settings = json.loads(settings_file.read_text(encoding="utf-8"))
+                assert agy_snapshot["antigravity"]["consent"] is True
+                assert agy_snapshot["antigravity_cli"]["consent"] is False
+                assert agy_settings["antigravity_auto_enabled"] is True
+                assert agy_settings["antigravity_cli_usage_enabled"] is False
+                assert call_counts["antigravity_cli"] == 0
+                assert not agy_history_checkbox.is_checked()
+                report["assertions"].append(
+                    "Antigravity quota opt-in stays separate from local-history opt-in"
+                )
+
+                # AGY parser reads canonical temporary fixture only after its own checkbox opt-in.
                 page.get_by_label("Período").select_option("today")
-                page.get_by_label("Permitir leitura de histórico local: Antigravity CLI").check()
+                advance_source_read_floor("antigravity_cli")
+                with page.expect_response(
+                    lambda response: (
+                        response.url.endswith("/api/consent")
+                        and response.request.method == "POST"
+                        and json.loads(response.request.post_data or "{}").get("source")
+                        == "antigravity_cli"
+                    ),
+                    timeout=5000,
+                ) as agy_history_consent_response:
+                    agy_history_checkbox.check()
+                assert agy_history_consent_response.value.status == 200
+                assert json.loads(agy_history_consent_response.value.request.post_data or "{}") == {
+                    "source": "antigravity_cli",
+                    "enabled": True,
+                }
+                _wait_until(
+                    lambda: call_counts["antigravity_cli"] == 1,
+                    "synthetic Antigravity local history read",
+                )
+                agy_snapshot = dashboard.service.get_snapshot()["sources"]
+                agy_settings = json.loads(settings_file.read_text(encoding="utf-8"))
+                assert agy_snapshot["antigravity"]["consent"] is True
+                assert agy_snapshot["antigravity_cli"]["consent"] is True
+                assert agy_settings["antigravity_auto_enabled"] is True
+                assert agy_settings["antigravity_cli_usage_enabled"] is True
+                report["assertions"].append(
+                    "Antigravity local-history opt-in explicitly enables history only"
+                )
                 page.get_by_role("cell", name="gemini-2.5-flash").wait_for(timeout=6000)
                 model_rows = _rows(page)
                 assert model_rows["gemini-2.5-flash"][1:7] == ["0", "—", "17", "—", "3", "6"]
@@ -1845,10 +1915,17 @@ def main(argv: list[str] | None = None) -> int:
                     )"""
                 )
                 assert not any(value in api_snapshot for value in private_values)
-                assert (
-                    "quota oficial desconhecida"
-                    in page.locator("article[aria-label='Antigravity CLI']").inner_text()
+                agy_card = page.locator("article[aria-label='Antigravity']")
+                assert agy_card.locator(".quota-line").count() == 0
+                assert "Quota Antigravity · janela informada pelo serviço" in agy_card.inner_text()
+                assert all(
+                    label not in agy_card.inner_text()
+                    for label in ("Antigravity CLI", "Antigravity IDE")
                 )
+                assert (
+                    "Identidade de autenticação não exposta pelo serviço" in agy_card.inner_text()
+                )
+                assert "Opt-in salvo" in agy_card.inner_text()
                 _screenshot(
                     page,
                     output_dir / "state-usage-models.png",
@@ -2044,9 +2121,11 @@ def main(argv: list[str] | None = None) -> int:
                 page.get_by_label("Fonte do histórico local").select_option("antigravity_cli")
                 page.get_by_role("button", name="Atualizar autorizadas").click()
                 assert agy_barrier["entered"].wait(4), "AGY controlled read did not enter barrier"
-                page.get_by_label("Permitir leitura de histórico local: Antigravity CLI").uncheck()
+                page.get_by_label(
+                    "Permitir leitura opcional de histórico local: Antigravity"
+                ).uncheck()
                 page.locator("#model-rows").get_by_text(
-                    "Autorize Antigravity CLI para ler histórico local."
+                    "Autorize Antigravity para ler histórico local."
                 ).wait_for(timeout=5000)
                 _screenshot(
                     page,
@@ -2060,7 +2139,9 @@ def main(argv: list[str] | None = None) -> int:
                     },
                     screenshots,
                 )
-                page.get_by_label("Permitir leitura de histórico local: Antigravity CLI").check()
+                page.get_by_label(
+                    "Permitir leitura opcional de histórico local: Antigravity"
+                ).check()
                 page.locator("#model-rows").get_by_text(
                     "Nenhuma contagem com horário conhecido neste período."
                 ).wait_for(timeout=5000)

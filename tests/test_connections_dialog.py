@@ -1,6 +1,10 @@
 import threading
 import time
 
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import QLabel
+
 from neuralmeter.antigravity_cli import AntigravityCliDiscovery
 from neuralmeter.ui.connections_dialog import ConnectionsDialog
 
@@ -31,14 +35,14 @@ def test_discovery_is_read_only_and_does_not_enable_consent(qapp, monkeypatch):
     )
     changes = []
     dialog = ConnectionsDialog(
-        {"claude": False, "codex": False, "antigravity": False},
+        {"claude": False, "codex": False, "antigravity_auto": False},
         lambda source, enabled: changes.append((source, enabled)),
     )
     dialog.discover()
     pump_until(qapp, lambda: dialog._discovery.isEnabled())
     assert "Instalado" in dialog._rows["claude"]["installation"].text()
     assert "Instalado" in dialog._rows["codex"]["installation"].text()
-    assert "Não encontrado" in dialog._rows["antigravity"]["installation"].text()
+    assert "Não encontrado" in dialog._rows["antigravity_auto"]["installation"].text()
     assert changes == []
     assert not dialog._enabled["claude"]
     dialog.close()
@@ -63,7 +67,7 @@ def test_connect_detected_requires_discovery_and_uses_explicit_opt_in(qapp, monk
     changes = []
     refreshes = []
     dialog = ConnectionsDialog(
-        {"claude": False, "codex": False, "antigravity": False},
+        {"claude": False, "codex": False, "antigravity_auto": False},
         lambda source, enabled: changes.append((source, enabled)),
         on_refresh=refreshes.append,
     )
@@ -89,7 +93,7 @@ def test_connect_detected_requires_discovery_and_uses_explicit_opt_in(qapp, monk
 
 def test_small_dialog_uses_scrollable_cards_without_hiding_source_states(qapp):
     dialog = ConnectionsDialog(
-        {"claude": False, "codex": False, "antigravity": False}, lambda *_: None
+        {"claude": False, "codex": False, "antigravity_auto": False}, lambda *_: None
     )
     dialog.resize(400, 320)
     dialog.show()
@@ -101,7 +105,7 @@ def test_small_dialog_uses_scrollable_cards_without_hiding_source_states(qapp):
     assert set(dialog._rows) == {
         "claude",
         "codex",
-        "antigravity",
+        "antigravity_auto",
         "antigravity_cli",
         "claude_history",
         "codex_history",
@@ -126,18 +130,31 @@ def test_antigravity_cli_detected_but_unsupported_never_grants_opt_in(qapp, monk
     changes = []
     observed = []
     dialog = ConnectionsDialog(
-        {"claude": False, "codex": False, "antigravity": False},
+        {"claude": False, "codex": False, "antigravity_auto": False},
         lambda *args: changes.append(args),
         on_discovered=lambda source, status: observed.append((source, status)),
     )
     dialog.discover()
     pump_until(qapp, lambda: dialog._discovery.isEnabled())
     row = dialog._rows["antigravity_cli"]
-    assert "agy CLI detectado (versão 1.5.9)" in row["installation"].text()
-    assert "consulta de quotas ainda não suportada" in row["quota"].text()
-    assert "Autenticação: ainda não verificada" in row["auth"].text()
-    assert "Não autorizada" in row["consent"].text()
+    assert "Leitura local disponível após opt-in" in row["installation"].text()
+    assert "Histórico: aguardando leitura autorizada" in row["quota"].text()
+    assert "Histórico local: Não autorizada" in row["consent"].text()
     assert not row["action"].isEnabled()
+    quota_row = dialog._rows["antigravity_auto"]
+    assert "quota não disponível por esta alternativa" in quota_row["quota"].text().lower()
+    assert all(
+        token not in quota_row[key].text()
+        for key in ("installation", "auth", "consent", "quota")
+        for token in ("CLI", "IDE")
+    )
+    assert "Coleta: Não autorizada" in quota_row["consent"].text()
+    history_card_labels = [
+        label.text() for label in row["action"].parentWidget().findChildren(QLabel)
+    ]
+    assert any("Histórico local (opcional)" in label for label in history_card_labels)
+    assert "Antigravity CLI" not in history_card_labels
+    assert dialog._enabled["antigravity_auto"] is False
     assert not dialog._connect_detected.isEnabled()
     dialog.connect_detected()
     assert changes == []
@@ -150,7 +167,7 @@ def test_antigravity_cli_detected_but_unsupported_never_grants_opt_in(qapp, monk
     dialog.close()
 
 
-def test_codex_discovery_failure_preserves_antigravity_cli_and_ide_install(
+def test_codex_discovery_failure_preserves_antigravity_local_discovery_state(
     qapp, monkeypatch, tmp_path
 ):
     exe = tmp_path / "agy.exe"
@@ -173,19 +190,27 @@ def test_codex_discovery_failure_preserves_antigravity_cli_and_ide_install(
         lambda: AntigravityCliDiscovery(exe, "1.5.9"),
     )
     dialog = ConnectionsDialog(
-        {"claude": False, "codex": False, "antigravity": False}, lambda *_: None
+        {"claude": False, "codex": False, "antigravity_auto": False}, lambda *_: None
     )
     dialog.discover()
     pump_until(qapp, lambda: dialog._discovery.isEnabled())
     assert dialog._locations["antigravity_cli"] == str(exe)
     assert dialog._versions["antigravity_cli"] == "1.5.9"
-    assert dialog._quota_status["antigravity_cli"] == "quota_unsupported"
+    assert dialog._quota_status["antigravity_auto"] == "server_not_found"
     assert "Descoberta indisponível" in dialog._rows["codex"]["installation"].text()
     assert "descoberta indisponível" in dialog._rows["codex"]["quota"].text()
     assert not dialog._rows["antigravity_cli"]["action"].isEnabled()
-    assert dialog._locations["antigravity"] == str(ide)
-    assert "IDE instalado" in dialog._rows["antigravity"]["installation"].text()
-    assert "serviço indisponível" in dialog._rows["antigravity"]["installation"].text()
+    assert dialog._locations["antigravity_auto"] == str(ide)
+    assert (
+        "fonte local identificada"
+        in dialog._rows["antigravity_auto"]["installation"].text().lower()
+    )
+    assert "serviço indisponível" in dialog._rows["antigravity_auto"]["installation"].text()
+    assert all(
+        token not in dialog._rows["antigravity_auto"][key].text()
+        for key in ("installation", "auth", "consent", "quota")
+        for token in ("CLI", "IDE")
+    )
     assert "private diagnostic" not in dialog._rows["codex"]["installation"].text()
     dialog.close()
 
@@ -207,7 +232,7 @@ def test_antigravity_cli_discovery_failure_preserves_claude_and_codex(qapp, monk
 
     monkeypatch.setattr("neuralmeter.ui.connections_dialog.discover_antigravity_cli", fail_agy)
     dialog = ConnectionsDialog(
-        {"claude": False, "codex": False, "antigravity": False}, lambda *_: None
+        {"claude": False, "codex": False, "antigravity_auto": False}, lambda *_: None
     )
     dialog.discover()
     pump_until(qapp, lambda: dialog._discovery.isEnabled())
@@ -223,7 +248,7 @@ def test_antigravity_cli_discovery_failure_preserves_claude_and_codex(qapp, monk
 
 def test_stale_discovery_result_is_ignored_and_close_fences_callback(qapp):
     dialog = ConnectionsDialog(
-        {"claude": False, "codex": False, "antigravity": False}, lambda *_: None
+        {"claude": False, "codex": False, "antigravity_auto": False}, lambda *_: None
     )
     dialog._discovery_generation = 3
     dialog._show_discovery(
@@ -258,7 +283,7 @@ def test_real_dialog_close_reopen_starts_new_generation_and_applies_fresh_agy(
         lambda: AntigravityCliDiscovery(exe, "1.5.9"),
     )
     dialog = ConnectionsDialog(
-        {"claude": False, "codex": False, "antigravity": False}, lambda *_: None
+        {"claude": False, "codex": False, "antigravity_auto": False}, lambda *_: None
     )
     dialog.show()
     qapp.processEvents()
@@ -287,7 +312,7 @@ def test_real_dialog_close_reopen_starts_new_generation_and_applies_fresh_agy(
     assert dialog._discovery_generation == fresh_epoch
     assert dialog._locations["antigravity_cli"] == str(exe)
     assert dialog._versions["antigravity_cli"] == "1.5.9"
-    assert dialog._quota_status["antigravity_cli"] == "quota_unsupported"
+    assert dialog._quota_status["antigravity_auto"] == "quota_unsupported"
     dialog.close()
 
 
@@ -311,7 +336,7 @@ def test_close_while_discovery_future_active_suppresses_late_result(qapp, monkey
         lambda: AntigravityCliDiscovery(None, None),
     )
     dialog = ConnectionsDialog(
-        {"claude": False, "codex": False, "antigravity": False}, lambda *_: None
+        {"claude": False, "codex": False, "antigravity_auto": False}, lambda *_: None
     )
     dialog.discover()
     assert started.wait(timeout=1)
@@ -437,7 +462,7 @@ def test_discovery_button_recovers_after_close_reopen_with_active_future(qapp, m
 
 def test_persistently_connected_source_reports_install_auth_consent_and_quota_separately(qapp):
     dialog = ConnectionsDialog(
-        {"claude": True, "codex": False, "antigravity": False}, lambda *_: None
+        {"claude": True, "codex": False, "antigravity_auto": False}, lambda *_: None
     )
     dialog.update_status("claude", "available", "authenticated")
     qapp.processEvents()
@@ -446,4 +471,55 @@ def test_persistently_connected_source_reports_install_auth_consent_and_quota_se
     assert "Autenticação: sessão reconhecida" in row["auth"].text()
     assert "Coleta: Autorizada" in row["consent"].text()
     assert "Quota: consulta recebida" in row["quota"].text()
+    dialog.close()
+
+
+def test_antigravity_guide_links_are_accessible_and_allowlisted(qapp, monkeypatch):
+    opened = []
+    toggles = []
+    urls = (
+        "https://antigravity.google/docs/getting-started/",
+        "https://antigravity.google/docs/install/",
+        "https://antigravity.google/docs/cli/commands/usage/",
+    )
+
+    def unexpected_discovery(*_args, **_kwargs):
+        raise AssertionError("guide must not start discovery")
+
+    monkeypatch.setattr("neuralmeter.ui.connections_dialog.discover_claude", unexpected_discovery)
+    monkeypatch.setattr("neuralmeter.ui.connections_dialog.discover_codex", unexpected_discovery)
+    monkeypatch.setattr(
+        "neuralmeter.ui.connections_dialog._antigravity_install", unexpected_discovery
+    )
+    monkeypatch.setattr(
+        "neuralmeter.ui.connections_dialog.antigravity_endpoint_available",
+        unexpected_discovery,
+    )
+    monkeypatch.setattr(
+        QDesktopServices,
+        "openUrl",
+        lambda url: opened.append(url.toString()) or True,
+    )
+
+    dialog = ConnectionsDialog(enabled={}, on_toggle=toggles.append)
+    guide = dialog.antigravity_guide
+    dialog.show()
+    qapp.processEvents()
+
+    assert guide.isVisible()
+    assert guide.accessibleName()
+    assert guide.accessibleDescription()
+    assert guide.textInteractionFlags() & Qt.TextInteractionFlag.TextBrowserInteraction
+    assert not guide.openExternalLinks()
+    for url in urls:
+        assert url in guide.text()
+        guide.linkActivated.emit(url)
+    assert opened == list(urls)
+
+    guide.linkActivated.emit("https://antigravity.google.evil/docs/install/")
+    guide.linkActivated.emit("javascript:alert(1)")
+    assert opened == list(urls)
+    assert toggles == []
+    assert dialog._searched is False
+    assert not any(dialog._enabled.values())
     dialog.close()

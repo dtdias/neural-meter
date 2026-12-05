@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 
-from PySide6.QtCore import QObject, Qt, Signal, Slot
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtCore import QObject, Qt, QUrl, Signal, Slot
+from PySide6.QtGui import QDesktopServices, QGuiApplication
 from PySide6.QtWidgets import (
     QDialog,
     QLabel,
@@ -19,6 +19,14 @@ from neuralmeter.antigravity import _antigravity_install, antigravity_endpoint_a
 from neuralmeter.antigravity_cli import discover_antigravity_cli
 from neuralmeter.claude_cli import discover_claude
 from neuralmeter.codex_cli import discover_codex
+
+ANTIGRAVITY_GUIDE_URLS = frozenset(
+    {
+        "https://antigravity.google/docs/getting-started/",
+        "https://antigravity.google/docs/install/",
+        "https://antigravity.google/docs/cli/commands/usage/",
+    }
+)
 
 
 class _DiscoveryResult(QObject):
@@ -39,14 +47,16 @@ class ConnectionsDialog(QDialog):
         ),
         ("codex", "Codex CLI", "Quotas consultadas via app-server oficial após opt-in."),
         (
-            "antigravity",
-            "Antigravity IDE",
-            "Experimental: quotas via serviço local identificado do IDE.",
+            "antigravity_auto",
+            "Antigravity",
+            "Quota selecionada automaticamente entre alternativas locais autorizadas. "
+            "Sem resposta válida, quota permanece desconhecida.",
         ),
         (
             "antigravity_cli",
-            "Antigravity CLI",
-            "Histórico local opt-in; quota oficial CLI/Gemini ainda não suportada.",
+            "Histórico local (opcional)",
+            "Opt-in separado; somente contadores e metadados locais permitidos; "
+            "não representa quota oficial.",
         ),
         (
             "claude_history",
@@ -62,10 +72,16 @@ class ConnectionsDialog(QDialog):
     HISTORY_SOURCES = frozenset({"antigravity_cli", "claude_history", "codex_history"})
 
     def __init__(
-        self, enabled: dict[str, bool], on_toggle, parent=None, on_refresh=None, on_discovered=None
+        self,
+        enabled: dict[str, bool],
+        on_toggle,
+        parent=None,
+        on_refresh=None,
+        on_discovered=None,
+        on_open_dashboard=None,
     ):
         super().__init__(parent)
-        self.setWindowTitle("Gerenciar conexões CLI")
+        self.setWindowTitle("Gerenciar conexões")
         self.setMinimumSize(360, 280)
         self.resize(540, 500)
         self._enabled = {source: False for source in ("claude_history", "codex_history")}
@@ -75,6 +91,7 @@ class ConnectionsDialog(QDialog):
         self._on_discovered = on_discovered
         self._locations = {key: None for key, _name, _description in self.SOURCES}
         self._versions: dict[str, str | None] = {}
+        self._ide_location: str | None = None
         self._antigravity_active = False
         self._auth_status = {key: "unknown" for key, _name, _description in self.SOURCES}
         self._quota_status = {key: "unknown" for key, _name, _description in self.SOURCES}
@@ -101,6 +118,40 @@ class ConnectionsDialog(QDialog):
         disclosure.setWordWrap(True)
         disclosure.setStyleSheet("font-size: 10pt;")
         layout.addWidget(disclosure)
+        self.antigravity_guide = QLabel(
+            "Antigravity · passos manuais: instale pelo link oficial; "
+            "autentique fora do NeuralMeter; "
+            "autorize Antigravity e atualize uma vez. Descoberta não autoriza leitura. "
+            "CLI documenta agy usage, mas segurança contra OAuth refresh "
+            "e gravações de configuração "
+            "não foi comprovada; NeuralMeter não executa essa consulta automaticamente. "
+            "Histórico local é opcional, separado e não representa quota. "
+            '<a href="https://antigravity.google/docs/getting-started/">Instalação CLI</a> · '
+            '<a href="https://antigravity.google/docs/install/">Autenticação manual</a> · '
+            '<a href="https://antigravity.google/docs/cli/commands/usage/">Quota oficial CLI</a>'
+        )
+        self.antigravity_guide.setWordWrap(True)
+        self.antigravity_guide.setAccessibleName("Guia manual do Antigravity")
+        self.antigravity_guide.setAccessibleDescription(
+            "Instalação CLI, autenticação manual fora do NeuralMeter e "
+            "documentação oficial de quota."
+        )
+        self.antigravity_guide.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextBrowserInteraction
+        )
+        self.antigravity_guide.setOpenExternalLinks(False)
+        self.antigravity_guide.linkActivated.connect(self._open_antigravity_guide)
+        layout.addWidget(self.antigravity_guide)
+        self.open_dashboard_button = QPushButton("Abrir Dashboard")
+        self.open_dashboard_button.setEnabled(on_open_dashboard is not None)
+        self.open_dashboard_button.setToolTip(
+            "Abre Dashboard existente"
+            if on_open_dashboard is not None
+            else "Dashboard indisponível"
+        )
+        if on_open_dashboard is not None:
+            self.open_dashboard_button.clicked.connect(on_open_dashboard)
+        layout.addWidget(self.open_dashboard_button)
         self._settings_warning = QLabel()
         self._settings_warning.setWordWrap(True)
         self._settings_warning.setStyleSheet("color: #b42318; font-size: 10pt;")
@@ -112,12 +163,24 @@ class ConnectionsDialog(QDialog):
         cards = QWidget()
         cards_layout = QVBoxLayout(cards)
         cards_layout.setContentsMargins(2, 2, 2, 2)
+        antigravity_card = None
+        antigravity_card_layout = None
         for key, title, description in self.SOURCES:
-            card = QWidget()
-            card_layout = QVBoxLayout(card)
-            card_layout.setContentsMargins(10, 8, 10, 8)
-            card_layout.addWidget(QLabel(f"<b>{title}</b>"))
-            card_layout.addWidget(QLabel(description))
+            if key == "antigravity_cli":
+                card = antigravity_card
+                card_layout = antigravity_card_layout
+                card_layout.addSpacing(8)
+                card_layout.addWidget(QLabel(f"<b>{title}</b>"))
+                card_layout.addWidget(QLabel(description))
+            else:
+                card = QWidget()
+                card_layout = QVBoxLayout(card)
+                card_layout.setContentsMargins(10, 8, 10, 8)
+                card_layout.addWidget(QLabel(f"<b>{title}</b>"))
+                card_layout.addWidget(QLabel(description))
+                if key == "antigravity_auto":
+                    antigravity_card = card
+                    antigravity_card_layout = card_layout
             status_labels = {}
             for state_key in ("installation", "auth", "consent", "quota"):
                 label = QLabel()
@@ -130,7 +193,8 @@ class ConnectionsDialog(QDialog):
             action.clicked.connect(lambda _checked=False, source=key: self._toggle(source))
             self._rows[key] = {**status_labels, "action": action}
             card_layout.addWidget(action)
-            cards_layout.addWidget(card)
+            if key != "antigravity_cli":
+                cards_layout.addWidget(card)
             self._render_action(key)
         cards_layout.addStretch(1)
         self._scroll.setWidget(cards)
@@ -147,12 +211,21 @@ class ConnectionsDialog(QDialog):
         layout.addWidget(self._refresh)
         self._update_refresh_enabled()
 
+    @staticmethod
+    def _open_antigravity_guide(url: str) -> None:
+        if url not in ANTIGRAVITY_GUIDE_URLS:
+            return
+        parsed = QUrl(url)
+        if parsed.scheme() != "https" or parsed.host() != "antigravity.google":
+            return
+        QDesktopServices.openUrl(parsed)
+
     def _render_action(self, source: str) -> None:
         row = self._rows[source]
         button = row["action"]
         enabled = self._enabled.get(source, False)
         if source in self.HISTORY_SOURCES:
-            button.setText("Desconectar histórico local" if enabled else "Conectar histórico local")
+            button.setText("Desativar histórico local" if enabled else "Permitir histórico local")
         else:
             button.setText("Desconectar" if enabled else "Conectar")
         button.setEnabled(
@@ -160,21 +233,26 @@ class ConnectionsDialog(QDialog):
             and (
                 enabled
                 or source in {"claude_history", "codex_history"}
+                or source == "antigravity_auto"
                 or (source not in self._discovery_errors and self._locations[source] is not None)
             )
         )
         if source in self._discovery_errors:
             install = "Descoberta indisponível; tente novamente"
+        elif source == "antigravity_auto" and self._ide_location is not None:
+            service = (
+                "consulta indisponível; tente novamente"
+                if "antigravity_service" in self._discovery_errors
+                else "serviço identificado ativo"
+                if self._antigravity_active
+                else "serviço de quota não detectado"
+            )
+            install = f"Fonte local identificada; {service}"
+        elif source == "antigravity_auto" and self._locations["antigravity_cli"] is not None:
+            install = "Alternativa local detectada; quota indisponível por esta alternativa"
         elif self._locations[source] is not None:
-            if source == "antigravity":
-                service = (
-                    "serviço indisponível; tente novamente"
-                    if "antigravity_service" in self._discovery_errors
-                    else "serviço identificado ativo"
-                    if self._antigravity_active
-                    else "serviço não detectado"
-                )
-                install = f"IDE instalado; {service}"
+            if source == "antigravity_auto" and self._locations[source] == "collector-confirmed":
+                install = "Fonte Antigravity respondeu"
             elif self._locations[source] == "collector-confirmed":
                 install = "Instalado (CLI respondeu)"
             else:
@@ -183,19 +261,26 @@ class ConnectionsDialog(QDialog):
             install = (
                 "Não encontrado nos locais conhecidos" if self._searched else "Ainda não verificada"
             )
-        if (
-            source == "antigravity_cli"
-            and source not in self._discovery_errors
-            and self._locations[source] is not None
-        ):
-            version = self._versions.get(source)
-            install = f"agy CLI detectado{f' (versão {version})' if version else ''}"
-        if source == "antigravity" and "antigravity_service" in self._discovery_errors:
-            install = "IDE instalado; descoberta do serviço indisponível; tente novamente"
+        if source == "antigravity_auto" and "antigravity_service" in self._discovery_errors:
+            if self._ide_location is not None:
+                install = "Fonte local identificada; serviço indisponível; tente novamente"
         consent = "Autorizada (opt-in salvo)" if enabled else "Não autorizada"
-        if source in {"claude_history", "codex_history"}:
+        if source in self.HISTORY_SOURCES:
+            if source == "antigravity_cli":
+                location = self._locations.get(source)
+                install = (
+                    "Descoberta indisponível; tente novamente"
+                    if source in self._discovery_errors
+                    else "Leitura local disponível após opt-in"
+                    if location is not None
+                    else "Fonte local não detectada nos locais conhecidos"
+                    if self._searched
+                    else "Fonte local ainda não verificada"
+                )
             row["installation"].setText(
-                "Layout local: consulta somente após opt-in"
+                install
+                if source == "antigravity_cli"
+                else "Layout local: consulta somente após opt-in"
                 if enabled
                 else "Layout local: não examinado"
             )
@@ -207,12 +292,13 @@ class ConnectionsDialog(QDialog):
             row["auth"].setText(
                 f"Autenticação: {self._auth_label(source, self._auth_status[source])}"
             )
-            row["consent"].setText(
+            consent_label = (
                 f"Histórico local: {consent}"
-                if source == "antigravity_cli"
+                if source in self.HISTORY_SOURCES
                 else f"Coleta: {consent}"
             )
-            row["quota"].setText(f"Quota: {self._quota_label(self._quota_status[source])}")
+            row["consent"].setText(consent_label)
+            row["quota"].setText(f"Quota: {self._quota_label(self._quota_status[source], source)}")
         self._update_refresh_enabled()
 
     def _update_refresh_enabled(self) -> None:
@@ -223,7 +309,12 @@ class ConnectionsDialog(QDialog):
     @Slot()
     def _request_refresh(self) -> None:
         if self._on_refresh is not None:
-            self._on_refresh(tuple(source for source, enabled in self._enabled.items() if enabled))
+            sources = (
+                "antigravity" if source in {"antigravity_auto", "antigravity_cli"} else source
+                for source, enabled in self._enabled.items()
+                if enabled
+            )
+            self._on_refresh(tuple(dict.fromkeys(sources)))
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
@@ -247,7 +338,7 @@ class ConnectionsDialog(QDialog):
 
     @staticmethod
     def _auth_label(source: str, status: str) -> str:
-        if source == "antigravity":
+        if source == "antigravity_auto":
             return "serviço local não expõe identidade de autenticação"
         return {
             "unknown": "ainda não verificada",
@@ -259,7 +350,26 @@ class ConnectionsDialog(QDialog):
         }.get(status, "estado não confirmado")
 
     @staticmethod
-    def _quota_label(status: str) -> str:
+    def _quota_label(status: str, source: str | None = None) -> str:
+        if source == "antigravity_auto":
+            return {
+                "unknown": "aguardando consulta",
+                "not_connected": "não consultada (opt-in desligado)",
+                "cli_not_installed": "fonte local não detectada",
+                "available": "consulta recebida; valores ausentes permanecem desconhecidos",
+                "quota_unavailable": "indisponível; quota permanece desconhecida",
+                "request_failed": "consulta falhou; quota desconhecida",
+                "rate_limited": "consulta limitada; quota desconhecida",
+                "identity_changed": "estado da conta atualizado; verificando quota",
+                "not_authenticated": "autenticação necessária; quota desconhecida",
+                "unsupported_auth": "autenticação incompatível; quota desconhecida",
+                "ide_not_found": "serviço local não detectado",
+                "server_not_found": "serviço local ausente",
+                "quota_unsupported": "consulta de quota não disponível por esta alternativa",
+                "discovery_unavailable": "descoberta local indisponível; tente novamente",
+                "auth_required": "autenticação necessária no serviço local",
+                "timeout": "sem resposta; quota desconhecida",
+            }.get(status, "estado não confirmado; quota desconhecida")
         return {
             "unknown": "aguardando consulta",
             "not_connected": "não consultada (opt-in desligado)",
@@ -379,6 +489,7 @@ class ConnectionsDialog(QDialog):
         for source, _title, _description in self.SOURCES:
             if (
                 source in self._enabled
+                and source not in self.HISTORY_SOURCES
                 and source not in self._discovery_errors
                 and self._locations[source] is not None
                 and not self._enabled[source]
@@ -396,28 +507,38 @@ class ConnectionsDialog(QDialog):
                 value = found.get(source)
                 self._locations[source] = str(value) if value is not None else None
         if "antigravity" not in errors:
-            self._locations["antigravity"] = found.get("antigravity")
+            self._ide_location = found.get("antigravity")
             self._antigravity_active = bool(found.get("antigravity_active", False))
         if "antigravity_cli" not in errors:
             location, version = found.get("antigravity_cli", (None, None))
             self._locations["antigravity_cli"] = location
             self._versions["antigravity_cli"] = version
+        self._locations["antigravity_auto"] = self._ide_location
+        if "antigravity" in errors and "antigravity_cli" in errors:
+            self._discovery_errors["antigravity_auto"] = True
         self._searched = True
-        for source in ("claude", "codex", "antigravity", "antigravity_cli"):
-            if source in errors:
+        for source in ("claude", "codex", "antigravity_auto"):
+            if source in self._discovery_errors:
                 self._quota_status[source] = "discovery_unavailable"
-            elif source == "antigravity_cli":
+            elif source == "antigravity_auto" and self._ide_location is not None:
+                self._quota_status[source] = (
+                    "available" if self._antigravity_active else "server_not_found"
+                )
+            elif source == "antigravity_auto" and self._locations["antigravity_cli"] is not None:
                 self._quota_status[source] = (
                     "quota_unsupported"
-                    if self._locations[source] is not None
-                    else "cli_not_installed"
+                    if self._locations["antigravity_cli"] is not None
+                    else "ide_not_found"
                 )
+            else:
+                self._quota_status[source] = "ide_not_found"
         can_connect_detected = any(
             source in self._enabled
-            and source not in errors
+            and source not in self._discovery_errors
             and self._locations[source] is not None
             and not self._enabled.get(source, False)
             for source, _title, _description in self.SOURCES
+            if source not in self.HISTORY_SOURCES
         )
         self._connect_detected.setEnabled(can_connect_detected)
         self._discovery.setEnabled(True)
@@ -470,13 +591,10 @@ class ConnectionsDialog(QDialog):
             "server_not_found",
         }
         absent = {"cli_not_installed", "ide_not_found"}
-        if (
-            source not in {"claude_history", "codex_history"}
-            and quota_status in confirmed_installed
-        ):
+        if source not in self.HISTORY_SOURCES and quota_status in confirmed_installed:
             self._locations[source] = "collector-confirmed"
             self._searched = True
-        elif source not in {"claude_history", "codex_history"} and quota_status in absent:
+        elif source not in self.HISTORY_SOURCES and quota_status in absent:
             self._locations[source] = None
             self._searched = True
         self._quota_status[source] = quota_status

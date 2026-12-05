@@ -1,9 +1,11 @@
+import math
 from datetime import UTC, datetime, timedelta
 
 import pytest
 from PySide6.QtCore import QEvent, QPoint, Qt
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtGui import QGuiApplication, QTextDocument
 from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QLabel, QProgressBar, QPushButton, QScrollArea
 
 from neuralmeter.ui.hud import HudWindow, UpdateBridge
 
@@ -23,11 +25,14 @@ def test_claude_cli_source_is_displayed_and_disconnect_clears_status(qapp):
     bridge.updated.connect(hud.on_update)
     bridge.updated.emit(
         "cli",
-        {"status": "available", "five_hour": {"percent": 62, "reset_at": None}},
+        {
+            "status": "available",
+            "five_hour": {"percent": 62, "reset_at": datetime.now(UTC) + timedelta(hours=1)},
+        },
     )
-    assert "62%" in hud.cli_status.text()
+    assert hud._quota_rows["claude"][0].value.text() == "62% usado"
     bridge.updated.emit("cli", {"status": "disconnected"})
-    assert "desconectado" in hud.cli_status.text()
+    assert "desconectado" in hud.cli_status.text().lower()
     assert not hasattr(hud, "rows")
 
 
@@ -38,30 +43,46 @@ def test_codex_cli_quota_uses_visible_codex_source(qapp):
         "codex",
         {
             "status": "available",
-            "windows": [{"scope": "primary", "percent": 38, "reset_at": None}],
+            "windows": [
+                {
+                    "scope": "primary",
+                    "percent": 38,
+                    "reset_at": datetime.now(UTC) + timedelta(hours=1),
+                }
+            ],
         },
     )
-    assert "Codex CLI:" in hud.codex_status.text()
-    assert "primary: 38% usado" in hud.codex_status.text()
-    assert "secondary" not in hud.codex_status.text()
+    assert hud.codex_status.text() == "Conectado"
+    assert hud._quota_rows["codex"][0].value.text() == "38% usado"
+    assert len(hud._quota_rows["codex"]) == 2
     assert not hasattr(hud, "rows")
 
 
-def test_antigravity_cli_detection_shows_unsupported_without_quota(qapp):
+def test_antigravity_history_status_never_leaks_into_primary_card_or_tooltip(qapp):
     hud = HudWindow()
-    hud.on_update("antigravity_cli", {"status": "quota_unsupported", "version": "1.5.9"})
-    assert "Antigravity CLI" in hud.antigravity_cli_status.text()
-    assert "consulta de quotas ainda não suportada" in hud.antigravity_cli_status.text()
-    assert "1.5.9" in hud.antigravity_cli_status.text()
-    assert "%" not in hud.antigravity_cli_status.text()
+    before = hud.antigravity_status.text()
+    hud.on_update(
+        "antigravity_cli",
+        {
+            "status": "quota_unsupported",
+            "version": "1.5.9",
+            "history_status": "not_connected",
+            "consent": False,
+        },
+    )
+    assert hud.antigravity_status.text() == before
+    assert all(token not in hud.antigravity_status.text() for token in ("CLI", "IDE", "versão"))
+    assert all(token not in hud.antigravity_status.toolTip() for token in ("CLI", "IDE", "versão"))
+    assert hud._payloads["antigravity_cli"]["version"] == "1.5.9"
     assert hud._payloads["antigravity"]["status"] == "not_connected"
 
 
 def test_antigravity_cli_discovery_failure_is_not_reported_as_absent(qapp):
     hud = HudWindow()
+    before = hud.antigravity_status.text()
     hud.on_update("antigravity_cli", {"status": "discovery_unavailable"})
-    assert "descoberta indisponível; tente novamente" in hud.antigravity_cli_status.text()
-    assert "%" not in hud.antigravity_cli_status.text()
+    assert hud.antigravity_status.text() == before
+    assert "descoberta" not in hud.antigravity_status.toolTip().lower()
 
 
 def test_hidden_quota_selection_keeps_source_connection_state_visible(qapp):
@@ -71,10 +92,10 @@ def test_hidden_quota_selection_keeps_source_connection_state_visible(qapp):
         {
             "status": "available",
             "auth_status": "authenticated",
-            "five_hour": {"percent": 25, "reset_at": None},
+            "five_hour": {"percent": 25, "reset_at": datetime.now(UTC) + timedelta(hours=1)},
         }
     )
-    assert "Claude Code: conectado com dados" in hud.cli_status.text()
+    assert "conectado" in hud.cli_status.text().lower()
     assert "25%" not in hud.cli_status.text()
     assert not hud.cli_status.isHidden()
     assert not hud.codex_status.isHidden()
@@ -84,7 +105,7 @@ def test_hidden_quota_selection_keeps_source_connection_state_visible(qapp):
     assert hud.empty_quota_action.text() == "Escolher quotas"
     assert not hud.empty_quota_action.isHidden()
     assert not hud.manage_button.isHidden()
-    assert hud.height() >= 270
+    assert hud.height() >= hud.expanded_page.minimumSizeHint().height()
     requests = []
     hud.request_quota_visibility.connect(lambda: requests.append(True))
     hud.empty_quota_action.click()
@@ -92,9 +113,9 @@ def test_hidden_quota_selection_keeps_source_connection_state_visible(qapp):
     assert all(value is False for value in hud._quota_visibility.values())
     assert hud._payloads["claude"]["status"] == "available"
     hud.set_compact(True)
-    assert hud.empty_quota_compact_action.text() == "Mostrar quotas CLI"
+    assert hud.empty_quota_compact_action.text() == "Mostrar quotas"
     assert not hud.empty_quota_compact_action.isHidden()
-    assert hud.height() >= 200
+    assert hud.height() >= hud.compact_page.minimumSizeHint().height()
 
 
 def test_cli_expired_window_percent_is_not_shown_as_current(qapp):
@@ -107,8 +128,8 @@ def test_cli_expired_window_percent_is_not_shown_as_current(qapp):
             "five_hour": {"percent": 81, "reset_at": now - timedelta(seconds=1)},
         }
     )
-    assert "quota desconhecida (reset vencido)" in hud.cli_status.text()
-    assert "81%" not in hud.cli_status.text()
+    assert "reset vencido" in hud.cli_status.toolTip().lower()
+    assert "81%" not in hud._quota_rows["claude"][0].value.text()
 
 
 def test_codex_snapshot_ttl_clears_old_percent(qapp):
@@ -123,8 +144,8 @@ def test_codex_snapshot_ttl_clears_old_percent(qapp):
         }
     )
     hud.tick()
-    assert "46%" not in hud.codex_status.text()
-    assert "desconhecido" in hud.codex_status.text()
+    assert "46%" not in hud.codex_status.toolTip()
+    assert "Indisponível" in hud._quota_rows["codex"][0].value.text()
 
 
 def test_antigravity_dynamic_bucket_selection_filters_without_zeroes(qapp):
@@ -141,7 +162,7 @@ def test_antigravity_dynamic_bucket_selection_filters_without_zeroes(qapp):
                     "model": "Gemini Flash",
                     "window": "weekly",
                     "used_percent": 25,
-                    "reset_at": None,
+                    "reset_at": datetime.now(UTC) + timedelta(days=7),
                 },
                 {
                     "bucket_id": "pro",
@@ -153,10 +174,10 @@ def test_antigravity_dynamic_bucket_selection_filters_without_zeroes(qapp):
             ],
         }
     )
-    assert "Gemini Flash" in hud.antigravity_status.text()
-    assert "25%" in hud.antigravity_status.text()
-    assert "identidade de conta não exposta" in hud.antigravity_status.text()
-    assert "Gemini Pro" not in hud.antigravity_status.text()
+    assert "Gemini Flash" in hud._quota_rows["antigravity"][0].title.text()
+    assert hud._quota_rows["antigravity"][0].value.text() == "25% usado"
+    assert "identidade de conta não exposta" in hud.antigravity_status.toolTip().lower()
+    assert all("Gemini Pro" not in row.title.text() for row in hud._quota_rows["antigravity"])
     assert not hasattr(hud, "rows")
 
 
@@ -186,8 +207,8 @@ def test_cli_reset_expiry_invalidates_only_affected_bucket_on_tick(qapp):
         }
     )
     hud.tick()
-    assert "51%" not in hud.codex_status.text()
-    assert "75%" in hud.codex_status.text()
+    assert "51%" not in hud.codex_status.toolTip()
+    assert "75%" in hud.codex_status.toolTip()
 
 
 def test_antigravity_reset_expiry_drops_only_expired_bucket_percent(qapp):
@@ -210,8 +231,8 @@ def test_antigravity_reset_expiry_drops_only_expired_bucket_percent(qapp):
         }
     )
     hud.tick()
-    assert "20%" not in hud.antigravity_status.text()
-    assert "70%" in hud.antigravity_status.text()
+    assert "20%" not in hud._quota_rows["antigravity"][0].value.text()
+    assert "70%" in hud._quota_rows["antigravity"][1].value.text()
 
 
 def test_cached_codex_snapshot_reapplies_new_visibility_without_refreshing_age(qapp):
@@ -222,8 +243,20 @@ def test_cached_codex_snapshot_reapplies_new_visibility_without_refreshing_age(q
         "status": "available",
         "observed_at": observed,
         "windows": [
-            {"limit_id": "codex", "scope": "primary", "percent": 15, "window_minutes": 300},
-            {"limit_id": "codex", "scope": "secondary", "percent": 63, "window_minutes": 10080},
+            {
+                "limit_id": "codex",
+                "scope": "primary",
+                "percent": 15,
+                "reset_at": now + timedelta(hours=5),
+                "window_minutes": 300,
+            },
+            {
+                "limit_id": "codex",
+                "scope": "secondary",
+                "percent": 63,
+                "reset_at": now + timedelta(days=7),
+                "window_minutes": 10080,
+            },
         ],
     }
     hud.set_codex_status(payload)
@@ -233,12 +266,12 @@ def test_cached_codex_snapshot_reapplies_new_visibility_without_refreshing_age(q
             "codex_cli_secondary": True,
         }
     )
-    assert "15" not in hud.codex_status.text()
-    assert "63" in hud.codex_status.text()
-    assert "10080m" in hud.codex_compact.text()
+    assert "15" not in hud.codex_status.toolTip()
+    assert "63" in hud.codex_status.toolTip()
+    assert hud.compact_meters["codex"][0].title.text() == "7d"
     assert hud._codex_observed_at == observed
     hud.set_quota_visibility({key: False for key in hud._quota_visibility})
-    assert "63" not in hud.codex_status.text()
+    assert "63" not in hud.codex_status.toolTip()
 
 
 def test_cached_codex_weekly_only_filter_survives_settings_reload(qapp, tmp_path):
@@ -257,25 +290,37 @@ def test_cached_codex_weekly_only_filter_survives_settings_reload(qapp, tmp_path
         {
             "status": "available",
             "windows": [
-                {"scope": "primary", "percent": 31, "window_minutes": 300},
-                {"scope": "secondary", "percent": 77, "window_minutes": 10080},
+                {
+                    "scope": "primary",
+                    "percent": 31,
+                    "reset_at": datetime.now(UTC) + timedelta(hours=5),
+                    "window_minutes": 300,
+                },
+                {
+                    "scope": "secondary",
+                    "percent": 77,
+                    "reset_at": datetime.now(UTC) + timedelta(days=7),
+                    "window_minutes": 10080,
+                },
             ],
         }
     )
     hud.set_quota_visibility(loaded)
-    assert "31" not in hud.codex_status.text()
-    assert "77" in hud.codex_status.text()
+    assert "31" not in hud.codex_status.toolTip()
+    assert "77" in hud.codex_status.toolTip()
 
 
 def test_default_expanded_size(qapp):
     hud = HudWindow()
-    assert (hud.width(), hud.height()) == (550, 270)
+    assert hud.width() >= 720
+    assert hud.height() >= hud.expanded_page.sizeHint().height()
     assert hud.stack.currentWidget() is hud.expanded_page
 
 
 def test_compact_initial(qapp):
     hud = HudWindow(compact=True)
-    assert (hud.width(), hud.height()) == (320, 150)
+    assert hud.width() >= 460
+    assert hud.height() >= hud.compact_page.sizeHint().height()
     assert hud.stack.currentWidget() is hud.compact_page
 
 
@@ -285,7 +330,7 @@ def test_set_compact_callback_once(qapp):
     hud.set_compact(True)
     hud.set_compact(True)
     assert calls == [True]
-    assert (hud.width(), hud.height()) == (320, 150)
+    assert hud.stack.currentWidget() is hud.compact_page
 
 
 def test_double_click_toggles(qapp):
@@ -302,11 +347,11 @@ def test_hover_expands_then_returns(qapp):
     calls = []
     hud = HudWindow(compact=True, on_compact_changed=calls.append)
     qapp.sendEvent(hud, QEvent(QEvent.Type.Enter))
-    assert (hud.width(), hud.height()) == (550, 270)
+    assert hud.stack.currentWidget() is hud.expanded_page
     qapp.sendEvent(hud, QEvent(QEvent.Type.Leave))
     assert hud._leave_timer.isActive()
     hud._leave_timer.timeout.emit()
-    assert (hud.width(), hud.height()) == (320, 150)
+    assert hud.stack.currentWidget() is hud.compact_page
     assert hud.compact is True
     assert calls == []
 
@@ -315,7 +360,303 @@ def test_hover_ignored_while_dragging(qapp):
     hud = HudWindow(compact=True)
     hud._drag_offset = QPoint(1, 1)
     qapp.sendEvent(hud, QEvent(QEvent.Type.Enter))
-    assert (hud.width(), hud.height()) == (320, 150)
+    assert hud.stack.currentWidget() is hud.compact_page
+
+
+def test_both_modes_render_two_window_meters_per_provider(qapp, monkeypatch):
+    from neuralmeter.ui import hud as hud_module
+
+    monkeypatch.setattr(hud_module, "_areas", lambda: [(0, 0, 800, 600)])
+    now = datetime(2026, 12, 5, 12, tzinfo=UTC)
+    hud = HudWindow(clock=lambda: now)
+    hud.set_cli_status(
+        {
+            "status": "available",
+            "five_hour": {"percent": 0, "reset_at": now + timedelta(hours=5)},
+            "seven_day": {"percent": 33, "reset_at": now + timedelta(days=7)},
+        }
+    )
+    hud.set_codex_status(
+        {
+            "status": "available",
+            "windows": [
+                {
+                    "scope": "primary",
+                    "percent": 6,
+                    "window_minutes": 300,
+                    "reset_at": now + timedelta(minutes=300),
+                },
+                {
+                    "scope": "secondary",
+                    "percent": 7,
+                    "window_minutes": 10080,
+                    "reset_at": now + timedelta(minutes=10080),
+                },
+            ],
+        }
+    )
+    hud.set_antigravity_status(
+        {
+            "status": "available",
+            "buckets": [
+                {
+                    "bucket_id": "flash",
+                    "model": "Gemini Flash",
+                    "window": "weekly",
+                    "window_minutes": 10080,
+                    "used_percent": 18,
+                    "reset_at": now + timedelta(days=7),
+                }
+            ],
+        }
+    )
+    hud.show()
+    qapp.processEvents()
+
+    for compact in (False, True):
+        hud.set_compact(compact)
+        hud._hover_expanded = False
+        hud._apply_mode()
+        qapp.processEvents()
+        if compact:
+            for source in ("claude", "codex", "antigravity"):
+                rows = hud.compact_meters[source]
+                assert len(rows) == 2
+                assert all(not row.isHidden() for row in rows)
+            assert [row.title.text() for row in hud.compact_meters["claude"]] == ["5h", "7d"]
+            assert [row.value.text() for row in hud.compact_meters["claude"]] == ["0%", "33%"]
+            assert [row.title.text() for row in hud.compact_meters["codex"]] == ["5h", "7d"]
+            assert [row.value.text() for row in hud.compact_meters["codex"]] == ["6%", "7%"]
+            assert "7d" in hud.compact_meters["antigravity"][0].title.text().lower()
+            assert hud.compact_meters["antigravity"][0].value.text() == "18%"
+            assert "janela?" in hud.compact_meters["antigravity"][1].title.text().lower()
+            assert not hud.compact_meters["antigravity"][1].track.isHidden()
+            assert hud.compact_meters["antigravity"][1].progress.isHidden()
+        else:
+            assert hud.isVisible()
+            assert len(hud._quota_rows["claude"]) == 2
+            assert len(hud._quota_rows["codex"]) == 2
+            assert len(hud._quota_rows["antigravity"]) == 2
+    hud.close()
+
+
+def test_unknown_compact_windows_use_neutral_track_not_zero(qapp):
+    hud = HudWindow()
+    hud.set_cli_status({"status": "unknown"})
+    hud.set_codex_status({"status": "unknown", "windows": []})
+    hud.set_antigravity_status({"status": "quota_unavailable", "buckets": []})
+    hud.set_compact(True)
+    for rows in hud.compact_meters.values():
+        assert len(rows) == 2
+        for row in rows:
+            assert not row.track.isHidden()
+            assert row.progress.isHidden()
+            assert row.value.text() == "Indisponível"
+            assert "0%" not in row.value.text()
+
+
+def _qtext_height(label: QLabel) -> int:
+    document = QTextDocument()
+    document.setDocumentMargin(0)
+    document.setDefaultFont(label.font())
+    document.setPlainText(label.text())
+    document.setTextWidth(max(1, label.contentsRect().width()))
+    return math.ceil(document.size().height())
+
+
+def _widget_visible_rect(widget):
+    full = widget.rect()
+    full.moveTopLeft(widget.mapToGlobal(QPoint(0, 0)))
+    visible = full
+    ancestors = []
+    parent = widget.parentWidget()
+    while parent is not None:
+        parent_rect = parent.rect()
+        parent_rect.moveTopLeft(parent.mapToGlobal(QPoint(0, 0)))
+        visible = visible.intersected(parent_rect)
+        if isinstance(parent, QScrollArea):
+            viewport_rect = parent.viewport().rect()
+            viewport_rect.moveTopLeft(parent.viewport().mapToGlobal(QPoint(0, 0)))
+            visible = visible.intersected(viewport_rect)
+            ancestors.append(parent)
+        parent = parent.parentWidget()
+    return full, visible, ancestors
+
+
+def _ensure_scroll_ancestors_visible(widget, scrolls, qapp):
+    for scroll in scrolls:
+        scroll.ensureWidgetVisible(widget, 2, 2)
+        qapp.processEvents()
+
+
+def test_long_provider_statuses_fit_content_and_small_viewport(qapp, monkeypatch):
+    from neuralmeter.ui import hud as hud_module
+
+    now = datetime(2026, 12, 5, 12, tzinfo=UTC)
+    monkeypatch.setattr(hud_module, "_areas", lambda: [(0, 0, 420, 250)])
+    hud = HudWindow(clock=lambda: now)
+    hud.set_cli_status(
+        {
+            "status": "available",
+            "auth_status": "authenticated",
+            "five_hour": {"percent": 0, "reset_at": now + timedelta(hours=5)},
+            "seven_day": {"percent": 33, "reset_at": now + timedelta(days=7)},
+            "history": {
+                "consent": True,
+                "status": "partial",
+                "coverage_partial": True,
+                "totals": {"input_tokens": 123456, "output_tokens": 654321},
+            },
+        }
+    )
+    hud.set_codex_status(
+        {
+            "status": "available",
+            "coverage_partial": True,
+            "windows": [
+                {
+                    "scope": "primary",
+                    "limit_name": "Long model window with details",
+                    "percent": 6,
+                    "window_minutes": 300,
+                    "reset_at": now + timedelta(minutes=300),
+                },
+                {
+                    "scope": "secondary",
+                    "limit_name": "Long weekly model window with details",
+                    "percent": 7,
+                    "window_minutes": 10080,
+                    "reset_at": now + timedelta(minutes=10080),
+                },
+            ],
+        }
+    )
+    hud.set_antigravity_status(
+        {
+            "status": "available",
+            "identity_known": False,
+            "buckets": [
+                {
+                    "bucket_id": "flash",
+                    "model": "Gemini Flash with long diagnostic detail",
+                    "window": "weekly",
+                    "window_minutes": 10080,
+                    "used_percent": 18,
+                    "reset_at": now + timedelta(days=7),
+                }
+            ],
+        }
+    )
+    hud.set_compact(False)
+    hud.show()
+    qapp.processEvents()
+
+    assert hud.isVisible()
+    assert hud.width() <= 420
+    assert hud.height() <= 250
+    assert hud.status_label.text() == "3/3"
+    assert hud.dashboard_button.text() == "Dashboard"
+    assert hud.manage_button.text() == "Conexões"
+    for label in (hud.cli_status, hud.codex_status, hud.antigravity_status):
+        hud._expanded_cards_scroll.ensureWidgetVisible(label, 2, 2)
+        qapp.processEvents()
+    assert all(
+        "transparent" in scroll.viewport().styleSheet() for scroll in hud._quota_scrolls.values()
+    )
+    for label in (hud.cli_status, hud.codex_status, hud.antigravity_status):
+        assert label.isVisible()
+        assert label.height() >= _qtext_height(label)
+    assert "reset" in hud.cli_status.toolTip().lower()
+    assert "300m" in hud.codex_status.toolTip()
+    assert "7d" in hud._quota_rows["antigravity"][0].title.text().lower()
+    assert all(word not in hud.antigravity_status.text() for word in ("CLI", "IDE"))
+
+    hud.set_compact(True)
+    qapp.processEvents()
+    assert hud.isVisible()
+    assert hud.width() <= 420
+    assert hud.height() <= 250
+    assert hud.dashboard_compact_button.text() == "Dashboard"
+    assert hud.manage_compact_button.text() == "Conexões"
+    assert all(len(rows) == 2 for rows in hud.compact_meters.values())
+    hud.close()
+
+
+def test_expanded_cards_reflow_and_scroll_without_clipping(qapp, monkeypatch):
+    from neuralmeter.ui import hud as hud_module
+
+    now = datetime(2026, 12, 5, 12, tzinfo=UTC)
+    monkeypatch.setattr(hud_module, "_areas", lambda: [(0, 0, 420, 250)])
+    hud = HudWindow(clock=lambda: now)
+    hud.set_cli_status(
+        {
+            "status": "available",
+            "five_hour": {"percent": 0, "reset_at": now + timedelta(hours=5)},
+            "seven_day": {"percent": 33, "reset_at": now + timedelta(days=7)},
+        }
+    )
+    hud.set_codex_status(
+        {
+            "status": "partial",
+            "coverage_partial": True,
+            "windows": [
+                {
+                    "scope": "primary",
+                    "percent": 6,
+                    "window_minutes": 300,
+                    "reset_at": now + timedelta(minutes=300),
+                },
+                {
+                    "scope": "secondary",
+                    "percent": 7,
+                    "window_minutes": 10080,
+                    "reset_at": now + timedelta(minutes=10080),
+                },
+            ],
+        }
+    )
+    hud.set_antigravity_status({"status": "quota_unavailable", "buckets": []})
+    hud.set_quota_visibility({key: True for key in hud._quota_visibility})
+    hud.set_compact(False)
+    hud.show()
+    qapp.processEvents()
+
+    assert hud.width() <= 420
+    assert hud.height() <= 250
+    assert hud._expanded_columns == 1
+    assert hud._expanded_cards_scroll.horizontalScrollBar().maximum() == 0
+    assert all(
+        scroll.horizontalScrollBar().maximum() == 0 for scroll in hud._quota_scrolls.values()
+    )
+    assert hud._expanded_cards_scroll.verticalScrollBar().maximum() > 0
+    assert hud._quota_rows["claude"][0].value.text() == "0% usado"
+    assert hud._quota_rows["antigravity"][0].value.text() == "Indisponível"
+
+    widgets = hud.expanded_page.findChildren(QLabel) + hud.expanded_page.findChildren(QPushButton)
+    widgets += hud.expanded_page.findChildren(QProgressBar)
+    for widget in widgets:
+        if widget.isHidden() or (isinstance(widget, QLabel) and not widget.text().strip()):
+            continue
+        _, _, scrolls = _widget_visible_rect(widget)
+        _ensure_scroll_ancestors_visible(widget, scrolls, qapp)
+        full, visible, _ = _widget_visible_rect(widget)
+        text = widget.text() if isinstance(widget, QLabel) else ""
+        assert visible == full, (widget.objectName(), text)
+
+    monkeypatch.setattr(hud_module, "_areas", lambda: [(0, 0, 800, 600)])
+    hud._apply_mode()
+    qapp.processEvents()
+    assert hud._expanded_columns == 3, (
+        hud._expanded_columns,
+        hud._minimum_expanded_card_width(),
+        hud.width(),
+        hud.stack.width(),
+        hud.expanded_page.width(),
+    )
+    assert hud.width() <= 800
+    assert hud.height() <= 600
+    assert hud._expanded_cards_scroll.horizontalScrollBar().maximum() == 0
+    hud.close()
 
 
 def test_apply_saved_position_none_inside_screen(qapp):
