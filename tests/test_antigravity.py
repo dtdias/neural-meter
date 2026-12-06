@@ -1,9 +1,12 @@
+import http.client
 import json
 import threading
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
+
+import pytest
 
 from neuralmeter.antigravity import (
     AntigravitySnapshot,
@@ -66,12 +69,38 @@ def test_parse_antigravity_model_and_dynamic_bucket_quotas_safely():
 
 
 def test_antigravity_source_runs_only_allowlisted_loopback_rpc_and_sanitizes(monkeypatch):
+    from neuralmeter import antigravity
+
     token = "csrf-private-marker"
     requests = []
+    server_ready = threading.Event()
+    requests_done = threading.Event()
+    transport_errors = []
+    server_errors = []
+    reply_types = []
+    fixed_now = datetime(2026, 12, 5, 12, tzinfo=UTC)
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed_now.astimezone(tz) if tz else fixed_now.replace(tzinfo=None)
+
+    monkeypatch.setattr(antigravity, "datetime", FixedDateTime)
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
+            try:
+                body_length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(body_length)
+            except (OSError, ValueError) as error:
+                server_errors.append(type(error).__name__)
+                return
+            if len(body) != body_length:
+                server_errors.append("incomplete-request-body")
+                return
             requests.append((self.path, self.headers.get("X-Codeium-Csrf-Token")))
+            if len(requests) == 3:
+                requests_done.set()
             if self.path.endswith("GetUserStatus"):
                 payload = {
                     "userStatus": {
@@ -92,15 +121,24 @@ def test_antigravity_source_runs_only_allowlisted_loopback_rpc_and_sanitizes(mon
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.wfile.write(body)
+            except OSError as error:
+                server_errors.append(type(error).__name__)
 
         def log_message(self, *_args):
             pass
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+
+    def serve():
+        server_ready.set()
+        server.serve_forever()
+
+    thread = threading.Thread(target=serve, daemon=True)
     thread.start()
     try:
+        assert server_ready.wait(timeout=1)
         install = Path(__file__)
         endpoint = _Endpoint(
             server.server_port,
@@ -111,13 +149,35 @@ def test_antigravity_source_runs_only_allowlisted_loopback_rpc_and_sanitizes(mon
         )
         monkeypatch.setattr("neuralmeter.antigravity._owned_endpoint", lambda _install: endpoint)
         monkeypatch.setattr("neuralmeter.antigravity._exact_listener_owned", lambda *_args: True)
-        snapshot = read_antigravity_quota(install_path=install, endpoint=endpoint)
+
+        def tracked_post(*args):
+            try:
+                reply = antigravity._post(*args)
+            except (OSError, http.client.HTTPException, TimeoutError, ValueError) as error:
+                transport_errors.append(type(error).__name__)
+                raise
+            reply_types.append("object" if isinstance(reply, dict) else "none")
+            return reply
+
+        snapshot = read_antigravity_quota(
+            install_path=install, endpoint=endpoint, post=tracked_post
+        )
     finally:
         server.shutdown()
         thread.join(timeout=1)
         server.server_close()
-    assert snapshot.status == "available"
+    assert snapshot.status == "available", {
+        "transport_errors": transport_errors,
+        "server_errors": server_errors,
+        "reply_types": reply_types,
+        "request_count": len(requests),
+    }
+    assert requests_done.is_set()
     assert snapshot.buckets[0].used_percent == 40
+    assert snapshot.observed_at == fixed_now
+    assert reply_types == ["object", "object", "object"]
+    assert transport_errors == []
+    assert server_errors == []
     assert [path.rsplit("/", 1)[-1] for path, _csrf in requests] == [
         "GetUserStatus",
         "RetrieveUserQuotaSummary",
@@ -125,6 +185,52 @@ def test_antigravity_source_runs_only_allowlisted_loopback_rpc_and_sanitizes(mon
     ]
     assert all(csrf == token for _path, csrf in requests)
     assert token not in repr(snapshot) and "account-private" not in repr(snapshot)
+
+
+def test_antigravity_transport_error_maps_to_request_failed_with_fake_barrier(monkeypatch):
+    from neuralmeter import antigravity
+
+    fixed_now = datetime(2026, 12, 5, 12, tzinfo=UTC)
+    entered = threading.Event()
+    release = threading.Event()
+    calls = []
+    result = []
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed_now.astimezone(tz) if tz else fixed_now.replace(tzinfo=None)
+
+    monkeypatch.setattr(antigravity, "datetime", FixedDateTime)
+    endpoint = _Endpoint(12345, "synthetic-csrf")
+
+    def fake_post(_endpoint, path, _timeout, _cancel_event):
+        calls.append(path)
+        if len(calls) == 1:
+            return {"userStatus": {}}
+        entered.set()
+        assert release.wait(timeout=1)
+        raise OSError("synthetic transport failure")
+
+    reader = threading.Thread(
+        target=lambda: result.append(
+            read_antigravity_quota(
+                install_path=Path("synthetic"), endpoint=endpoint, post=fake_post
+            )
+        )
+    )
+    reader.start()
+    assert entered.wait(timeout=1)
+    release.set()
+    reader.join(timeout=1)
+
+    assert not reader.is_alive()
+    assert calls == [
+        "/exa.language_server_pb.LanguageServerService/GetUserStatus",
+        "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary",
+    ]
+    assert len(result) == 1 and result[0].status == "request_failed"
+    assert result[0].observed_at is None
 
 
 def test_antigravity_absent_and_cancelled_states_do_not_touch_transport(monkeypatch):
@@ -147,6 +253,150 @@ def test_antigravity_missing_quota_is_unknown_never_zero():
         post=lambda *_args: {"groups": []},
     )
     assert snap == AntigravitySnapshot("quota_unavailable")
+
+
+@pytest.mark.parametrize("layout", ["model", "summary"])
+@pytest.mark.parametrize(
+    ("remaining", "reset_kind", "expected_percent"),
+    [
+        (0.99999, "absent", 0.001),
+        (0.99999, "null", 0.001),
+        (0.99999, "future", 0.001),
+        (1.0, "absent", 0.0),
+        (1.0, "null", 0.0),
+        (0.0, "absent", 100.0),
+        (True, "absent", None),
+        (-0.1, "absent", None),
+        (1.1, "absent", None),
+        (float("nan"), "absent", None),
+        (float("inf"), "absent", None),
+        (float("-inf"), "absent", None),
+    ],
+)
+def test_ide_quota_layouts_preserve_precision_and_guard_invalid_fractions(
+    layout, remaining, reset_kind, expected_percent
+):
+    quota = {"remainingFraction": remaining}
+    bucket = {"bucketId": "precision-bucket", "window": "5h", **quota}
+    if reset_kind == "null":
+        quota["resetTime"] = None
+        bucket["resetTime"] = None
+    elif reset_kind == "future":
+        reset = (datetime.now(UTC) + timedelta(days=1)).isoformat()
+        quota["resetTime"] = reset
+        bucket["resetTime"] = reset
+    status = {
+        "userStatus": {
+            "cascadeModelConfigData": {
+                "clientModelConfigs": [
+                    {"modelOrAlias": {"model": "MODEL_PRECISION"}, "quotaInfo": quota}
+                ]
+            }
+        }
+    }
+    summary = {"groups": [{"name": "Precision", "buckets": [bucket]}]}
+
+    rows = parse_antigravity_quota(
+        status if layout == "model" else None,
+        summary if layout == "summary" else None,
+    )
+    row = (
+        next(item for item in rows if item.model == "MODEL_PRECISION")
+        if layout == "model"
+        else next(item for item in rows if item.bucket_id == "precision-bucket")
+    )
+
+    if expected_percent is None:
+        assert row.used_percent is None
+    else:
+        assert row.used_percent == pytest.approx(expected_percent)
+    assert row.reset_state == ("valid" if reset_kind == "future" else "absent")
+
+
+@pytest.mark.parametrize("layout", ["model", "summary"])
+@pytest.mark.parametrize(
+    ("literal", "reset", "expected_percent", "expected_reset_state"),
+    [
+        ("1", "absent", 0.0, "absent"),
+        ("1", "null", 0.0, "absent"),
+        ("0", "absent", 100.0, "absent"),
+        ("0.99999999999999999", "absent", None, "absent"),
+        ("0.99999999999999999", "null", None, "absent"),
+        ("0.99999999999999999", "future", None, "valid"),
+        ("1.00000000000000001", "absent", None, "absent"),
+        ("-0.00000000000000001", "absent", None, "absent"),
+        ("1e-400", "absent", None, "absent"),
+        ("true", "absent", None, "absent"),
+        ("NaN", "absent", None, "absent"),
+        ("Infinity", "absent", None, "absent"),
+        ("-Infinity", "absent", None, "absent"),
+    ],
+)
+def test_ide_raw_json_keeps_exact_fraction_for_both_quota_layouts(
+    monkeypatch, layout, literal, reset, expected_percent, expected_reset_state
+):
+    from neuralmeter import antigravity
+
+    reset_field = {
+        "absent": b"",
+        "null": b',"resetTime":null',
+        "future": b',"resetTime":"2099-01-01T00:00:00Z"',
+    }[reset]
+    if layout == "model":
+        raw_json = (
+            b'{"userStatus":{"cascadeModelConfigData":{"clientModelConfigs":[{'
+            b'"modelOrAlias":{"model":"MODEL_PRECISION"},"quotaInfo":{'
+            b'"remainingFraction":' + literal.encode("ascii") + reset_field + b"}}]}}}"
+        )
+        path = antigravity._MODELS_PATH
+    else:
+        raw_json = (
+            b'{"groups":[{"name":"Precision","buckets":[{"bucketId":"precision",'
+            b'"window":"5h","remainingFraction":' + literal.encode("ascii") + reset_field + b"}]}]}"
+        )
+        path = antigravity._QUOTA_PATH
+
+    endpoint = _Endpoint(45555, "csrf", 7, 1.0, Path("synthetic"))
+
+    class Response:
+        status = 200
+
+        def getheader(self, _name):
+            return None
+
+        def read(self, _size):
+            return raw_json
+
+        def close(self):
+            pass
+
+    class Connection:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def request(self, *_args, **_kwargs):
+            pass
+
+        def getresponse(self):
+            return Response()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(antigravity, "_owned_endpoint", lambda *_args: endpoint)
+    monkeypatch.setattr(antigravity, "_endpoint_identity", lambda _endpoint: "stable")
+    monkeypatch.setattr(antigravity, "_exact_listener_owned", lambda *_args: True)
+    monkeypatch.setattr(antigravity.http.client, "HTTPConnection", Connection)
+    payload = antigravity._post(endpoint, path, 1.0)
+    rows = parse_antigravity_quota(
+        payload if layout == "model" else None,
+        payload if layout == "summary" else None,
+    )
+
+    row = rows[0]
+    assert row.used_percent == expected_percent
+    assert row.reset_state == expected_reset_state
+    assert isinstance(row.used_percent, float | type(None))
 
 
 def test_antigravity_api_bucket_limit_marks_partial_coverage():

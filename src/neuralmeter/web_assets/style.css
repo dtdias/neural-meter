@@ -39,6 +39,12 @@ select { min-width: 132px; padding: 9px 30px 9px 11px; border: 1px solid var(--l
 .refresh-icon { width: 17px; height: 17px; margin-right: 6px; }
 .source-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
 .source-card { position: relative; min-height: 202px; overflow: hidden; border: 1px solid var(--line); border-radius: 18px; padding: 21px; background: linear-gradient(145deg, var(--surface), var(--surface-2)); box-shadow: var(--shadow); }
+.guide-grid { margin-top: 12px; }
+.guide-card { min-height: 0; overflow: visible; overflow-wrap: anywhere; }
+.guide-card ol { padding-left: 20px; color: var(--muted); font-size: 12px; }
+.guide-card li + li { margin-top: 7px; }
+.guide-card p { color: var(--muted); font-size: 12px; }
+.guide-card a { color: var(--blue); text-underline-offset: 3px; }
 .source-card::before { position: absolute; top: -45px; right: -36px; width: 100px; height: 100px; border: 1px solid var(--line); border-radius: 50%; content: ""; }
 .card-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
 .source-card h3 { margin: 0; font-size: 15px; }

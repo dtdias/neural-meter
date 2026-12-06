@@ -6,15 +6,21 @@ import hashlib
 import hmac
 import http.client
 import json
-import math
 import os
 import re
 import secrets
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 
 import psutil
+
+from neuralmeter.quota_numbers import (
+    finite_number_to_float,
+    parse_json_decimal,
+    remaining_fraction_percent,
+)
 
 MAX_BODY_BYTES = 64 * 1024
 REQUEST_TIMEOUT = 3.0
@@ -34,6 +40,7 @@ class AntigravityBucket:
     window: str
     used_percent: float | None
     reset_at: datetime | None
+    reset_state: str = "unknown"
 
 
 @dataclass(frozen=True)
@@ -214,7 +221,7 @@ def _post(endpoint: _Endpoint, path: str, timeout: float, cancel_event=None) -> 
         response.close()
         if len(raw) > MAX_BODY_BYTES:
             return None
-        result = json.loads(raw)
+        result = json.loads(raw, parse_float=parse_json_decimal)
         return result if isinstance(result, dict) else None
     finally:
         connection.close()
@@ -254,29 +261,31 @@ def _safe_label(value: object, fallback: str) -> str:
 def _percent_from_quota(quota: object) -> float | None:
     if not isinstance(quota, dict):
         return None
-    remaining = quota.get("remainingFraction")
-    if isinstance(remaining, bool) or not isinstance(remaining, int | float):
-        return None
-    if not math.isfinite(remaining) or not 0 <= remaining <= 1:
-        return None
-    return round((1 - remaining) * 100, 2)
+    return remaining_fraction_percent(quota.get("remainingFraction"))
+
+
+def _reset_time_state(value: object, *, present: bool = True) -> tuple[datetime | None, str]:
+    if not present or value is None:
+        return None, "absent"
+    if isinstance(value, int | float | Decimal) and not isinstance(value, bool):
+        numeric = finite_number_to_float(value)
+        if numeric is None or numeric < 0:
+            return None, "invalid"
+        try:
+            return datetime.fromtimestamp(numeric, UTC), "valid"
+        except (OSError, OverflowError, ValueError):
+            return None, "invalid"
+    if not isinstance(value, str):
+        return None, "invalid"
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return (dt.astimezone(UTC), "valid") if dt.tzinfo else (None, "invalid")
+    except ValueError:
+        return None, "invalid"
 
 
 def _reset_time(value: object) -> datetime | None:
-    if isinstance(value, int | float) and not isinstance(value, bool):
-        if not math.isfinite(value) or value < 0:
-            return None
-        try:
-            return datetime.fromtimestamp(value, UTC)
-        except (OSError, OverflowError, ValueError):
-            return None
-    if not isinstance(value, str):
-        return None
-    try:
-        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        return dt.astimezone(UTC) if dt.tzinfo else None
-    except ValueError:
-        return None
+    return _reset_time_state(value)[0]
 
 
 def parse_antigravity_quota(
@@ -299,12 +308,16 @@ def parse_antigravity_quota(
                 model = _safe_label(model, "model")
                 bucket = _safe_id(model, "model")
                 window = "weekly" if "week" in str(info.get("window", "")).lower() else "unknown"
+                reset_at, reset_state = _reset_time_state(
+                    info.get("resetTime"), present="resetTime" in info
+                )
                 rows[(bucket, window)] = AntigravityBucket(
                     bucket,
                     model,
                     window,
                     _percent_from_quota(info),
-                    _reset_time(info.get("resetTime")),
+                    reset_at,
+                    reset_state,
                 )
     if quota_summary:
         for node in _walk_dicts(quota_summary):
@@ -323,18 +336,12 @@ def parse_antigravity_quota(
                     model = _safe_label(bucket.get("model") or group_name, group_name)
                     raw_window = _safe_id(bucket.get("window"), "unknown")
                     window = raw_window if raw_window in {"weekly", "5h"} else "unknown"
-                    remaining = bucket.get("remainingFraction")
-                    if isinstance(remaining, bool) or not isinstance(remaining, int | float):
-                        remaining = None
-                    percent = (
-                        round((1 - remaining) * 100, 2)
-                        if remaining is not None
-                        and math.isfinite(remaining)
-                        and 0 <= remaining <= 1
-                        else None
+                    percent = remaining_fraction_percent(bucket.get("remainingFraction"))
+                    reset_at, reset_state = _reset_time_state(
+                        bucket.get("resetTime"), present="resetTime" in bucket
                     )
                     rows[(bucket_id, window)] = AntigravityBucket(
-                        bucket_id, model, window, percent, _reset_time(bucket.get("resetTime"))
+                        bucket_id, model, window, percent, reset_at, reset_state
                     )
     return tuple(rows.values())[:256]
 

@@ -58,6 +58,110 @@ def test_codex_cli_quota_uses_visible_codex_source(qapp):
     assert not hasattr(hud, "rows")
 
 
+def test_fresh_explicit_zero_without_reset_renders_in_both_hud_modes(qapp):
+    now = datetime(2026, 12, 5, 12, tzinfo=UTC)
+    hud = HudWindow(clock=lambda: now)
+    hud.set_quota_visibility(
+        {
+            **{key: False for key in hud._quota_visibility},
+            "claude_cli_5h": True,
+            "codex_cli_primary": True,
+            "antigravity": True,
+            "antigravity_zero_5h": True,
+        }
+    )
+    hud.set_cli_status(
+        {
+            "status": "available",
+            "observed_at": now,
+            "five_hour": {
+                "percent": 0,
+                "reset_at": None,
+                "reset_state": "absent",
+            },
+        }
+    )
+    hud.set_codex_status(
+        {
+            "status": "available",
+            "observed_at": now,
+            "windows": [
+                {
+                    "scope": "primary",
+                    "limit_id": "codex",
+                    "percent": 0,
+                    "reset_at": None,
+                    "reset_state": "absent",
+                }
+            ],
+        }
+    )
+    hud.set_antigravity_status(
+        {
+            "status": "available",
+            "observed_at": now,
+            "buckets": [
+                {
+                    "bucket_id": "zero",
+                    "model": "gemini-2.5-pro",
+                    "window": "5h",
+                    "used_percent": 0,
+                    "reset_at": None,
+                    "reset_state": "absent",
+                }
+            ],
+        }
+    )
+
+    hud.show()
+    qapp.processEvents()
+    for source in ("claude", "codex", "antigravity"):
+        row = hud._quota_rows[source][0]
+        assert row.value.text() == "0% usado"
+        assert row.progress.isVisible()
+        assert row.progress.value() == 0
+        assert row.reset.text() == "Reset desconhecido"
+
+    hud.set_compact(True)
+    qapp.processEvents()
+    for source in ("claude", "codex", "antigravity"):
+        row = hud.compact_meters[source][0]
+        assert row.value.text() == "0%"
+        assert row.progress.isVisible()
+        assert row.progress.value() == 0
+        assert row.reset.text() == "Reset desconhecido"
+    hud.close()
+
+
+@pytest.mark.parametrize(
+    ("reset_state", "observed_at", "expected"),
+    [
+        ("invalid", datetime(2026, 12, 5, 12, tzinfo=UTC), "Indisponível"),
+        ("absent", datetime(2026, 12, 5, 11, 57, 59, tzinfo=UTC), "Indisponível"),
+        ("absent", datetime(2026, 12, 5, 12, 0, 1, tzinfo=UTC), "Indisponível"),
+    ],
+)
+def test_zero_without_reset_requires_fresh_explicit_absence(
+    qapp, reset_state, observed_at, expected
+):
+    now = datetime(2026, 12, 5, 12, tzinfo=UTC)
+    hud = HudWindow(clock=lambda: now)
+    hud.set_quota_visibility({key: key == "claude_cli_5h" for key in hud._quota_visibility})
+    hud.set_cli_status(
+        {
+            "status": "available",
+            "observed_at": observed_at,
+            "five_hour": {
+                "percent": 0,
+                "reset_at": None,
+                "reset_state": reset_state,
+            },
+        }
+    )
+
+    assert hud._quota_rows["claude"][0].value.text() == expected
+
+
 def test_antigravity_history_status_never_leaks_into_primary_card_or_tooltip(qapp):
     hud = HudWindow()
     before = hud.antigravity_status.text()

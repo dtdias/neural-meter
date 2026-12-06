@@ -111,6 +111,7 @@ def _hud_payloads_from_snapshot(snapshot: dict) -> dict[str, dict]:
                 "percent": item.get("percent"),
                 "reset_at": _parse_snapshot_datetime(item.get("reset_at")),
                 "window_minutes": item.get("window_minutes"),
+                "reset_state": item.get("reset_state", "unknown"),
             }
         )
     buckets = []
@@ -125,6 +126,7 @@ def _hud_payloads_from_snapshot(snapshot: dict) -> dict[str, dict]:
                 "used_percent": item.get("used_percent"),
                 "reset_at": _parse_snapshot_datetime(item.get("reset_at")),
                 "window_minutes": item.get("window_minutes"),
+                "reset_state": item.get("reset_state", "unknown"),
             }
         )
     return {
@@ -138,12 +140,14 @@ def _hud_payloads_from_snapshot(snapshot: dict) -> dict[str, dict]:
                 "reset_at": _parse_snapshot_datetime(
                     (claude_quotas.get("5 horas") or {}).get("reset_at")
                 ),
+                "reset_state": (claude_quotas.get("5 horas") or {}).get("reset_state", "unknown"),
             },
             "seven_day": {
                 "percent": (claude_quotas.get("7 dias") or {}).get("percent"),
                 "reset_at": _parse_snapshot_datetime(
                     (claude_quotas.get("7 dias") or {}).get("reset_at")
                 ),
+                "reset_state": (claude_quotas.get("7 dias") or {}).get("reset_state", "unknown"),
             },
         },
         "codex": {
@@ -661,9 +665,8 @@ def _run_shared_app(argv: list[str] | None, service, dashboard) -> int:
                 service.get_snapshot()["sources"][snapshot_source]["consent"] is True,
             )
 
-    def refresh_sources(sources: tuple[str, ...]) -> None:
-        for source in sources:
-            service.refresh(source)
+    def refresh_sources(sources: tuple[str, ...]) -> dict[str, str]:
+        return service.request_refresh_many(sources)
 
     def on_discovered(source: str, data: dict) -> None:
         if source == "antigravity_cli":

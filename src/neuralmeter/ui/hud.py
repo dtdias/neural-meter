@@ -2,7 +2,7 @@
 
 import math
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from PySide6.QtCore import QObject, QPoint, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QGuiApplication, QPainter, QTextDocument
@@ -31,6 +31,32 @@ from neuralmeter.ui.view_model import format_countdown
 EXPANDED_MIN_WIDTH = 720
 COMPACT_MIN_WIDTH = 500
 LEAVE_DELAY_MS = 600
+
+
+def _valid_quota_value(percent, reset_at, reset_state, observed_at, now) -> bool:
+    if (
+        isinstance(percent, bool)
+        or not isinstance(percent, int | float)
+        or not math.isfinite(percent)
+        or not 0 <= percent <= 100
+    ):
+        return False
+    if isinstance(reset_at, datetime):
+        return reset_at.tzinfo is not None and reset_at > now
+    if percent != 0 or reset_at is not None or reset_state != "absent":
+        return False
+    if (
+        not isinstance(observed_at, datetime)
+        or observed_at.tzinfo is None
+        or not isinstance(now, datetime)
+        or now.tzinfo is None
+    ):
+        return False
+    try:
+        age = now.astimezone(UTC) - observed_at.astimezone(UTC)
+    except (OverflowError, TypeError, ValueError):
+        return False
+    return timedelta(0) <= age <= timedelta(seconds=120)
 
 
 class UpdateBridge(QObject):
@@ -77,18 +103,19 @@ class _QuotaRow(QWidget):
         )
 
     def update_value(
-        self, title: str, percent, reset_at, clock, tooltip: str | None = None
+        self,
+        title: str,
+        percent,
+        reset_at,
+        clock,
+        tooltip: str | None = None,
+        *,
+        reset_state: str = "unknown",
+        observed_at=None,
     ) -> None:
         self.title.setText(title)
         self.title.setToolTip(tooltip or title)
-        valid = (
-            isinstance(percent, int | float)
-            and not isinstance(percent, bool)
-            and math.isfinite(percent)
-            and 0 <= percent <= 100
-            and isinstance(reset_at, datetime)
-            and reset_at > clock()
-        )
+        valid = _valid_quota_value(percent, reset_at, reset_state, observed_at, clock())
         self.progress.setAccessibleName(
             f"{title}: {percent:g}% usado" if valid else f"{title}: indisponível"
         )
@@ -145,16 +172,17 @@ class _CompactQuotaRow(QWidget):
         self.update_value(title, None, None, lambda: datetime.now(UTC))
 
     def update_value(
-        self, title: str, percent, reset_at, clock, tooltip: str | None = None
+        self,
+        title: str,
+        percent,
+        reset_at,
+        clock,
+        tooltip: str | None = None,
+        *,
+        reset_state: str = "unknown",
+        observed_at=None,
     ) -> None:
-        valid = (
-            isinstance(percent, int | float)
-            and not isinstance(percent, bool)
-            and math.isfinite(percent)
-            and 0 <= percent <= 100
-            and isinstance(reset_at, datetime)
-            and reset_at > clock()
-        )
+        valid = _valid_quota_value(percent, reset_at, reset_state, observed_at, clock())
         self.title.setText(title)
         self.title.setToolTip(tooltip or title)
         self.progress.setAccessibleName(
@@ -165,10 +193,14 @@ class _CompactQuotaRow(QWidget):
         self.progress.setValue(round(percent) if valid else 0)
         self.value.setText(f"{percent:g}%" if valid else "Indisponível")
         self.reset.setText(
-            f"Reset {format_countdown(reset_at, clock())}" if valid else "Reset desconhecido"
+            f"Reset {format_countdown(reset_at, clock())}"
+            if valid and isinstance(reset_at, datetime)
+            else "Reset desconhecido"
         )
         self.setToolTip(
             f"{title}: {percent:g}% usado; reset {format_countdown(reset_at, clock())}"
+            if valid and isinstance(reset_at, datetime)
+            else f"{title}: {percent:g}% usado; reset desconhecido"
             if valid
             else f"{title}: quota desconhecida; reset desconhecido"
         )
@@ -592,6 +624,8 @@ class HudWindow(QWidget):
                 data.get("reset_at"),
                 self._clock,
                 str(data.get("tooltip") or ""),
+                reset_state=data.get("reset_state", "unknown"),
+                observed_at=data.get("observed_at"),
             )
             row.setVisible(data.get("visible", True))
         for row in rendered[len(rows) :]:
@@ -607,6 +641,8 @@ class HudWindow(QWidget):
                 data.get("reset_at"),
                 self._clock,
                 str(data.get("tooltip") or ""),
+                reset_state=data.get("reset_state", "unknown"),
+                observed_at=data.get("observed_at"),
             )
             row.setVisible(data.get("visible", True))
 
@@ -615,15 +651,8 @@ class HudWindow(QWidget):
             self._manage_callback()
 
     @staticmethod
-    def _valid_percent(percent, reset_at, now) -> bool:
-        return (
-            isinstance(percent, int | float)
-            and not isinstance(percent, bool)
-            and math.isfinite(percent)
-            and 0 <= percent <= 100
-            and isinstance(reset_at, datetime)
-            and reset_at > now
-        )
+    def _valid_percent(percent, reset_at, now, *, reset_state="unknown", observed_at=None) -> bool:
+        return _valid_quota_value(percent, reset_at, reset_state, observed_at, now)
 
     def _update_source_summary(self, source: str, status: str) -> None:
         if source not in {"claude", "codex", "antigravity"}:
@@ -667,6 +696,7 @@ class HudWindow(QWidget):
         if status == "quota_unavailable" and auth_status == "authenticated":
             labels[status] = "Sessão autenticada; quota indisponível"
         details = []
+        observed_at = data.get("observed_at")
         windows = (("five_hour", "5h", "claude_cli_5h"), ("seven_day", "7d", "claude_cli_weekly"))
         rows = []
         compact_rows = []
@@ -674,15 +704,24 @@ class HudWindow(QWidget):
             quota = data.get(key) if isinstance(data.get(key), dict) else {}
             percent = quota.get("percent")
             reset = quota.get("reset_at")
+            reset_state = quota.get("reset_state", "unknown")
             visible = self._quota_visibility.get(selection, False)
             if visible:
                 if isinstance(reset, datetime) and reset <= self._clock():
                     details.append(f"{name}: quota desconhecida; reset vencido")
-                elif self._valid_percent(percent, reset, self._clock()):
-                    details.append(
-                        f"{name}: {percent:g}% usado; "
-                        f"reset {format_countdown(reset, self._clock())}"
+                elif self._valid_percent(
+                    percent,
+                    reset,
+                    self._clock(),
+                    reset_state=reset_state,
+                    observed_at=observed_at,
+                ):
+                    reset_text = (
+                        format_countdown(reset, self._clock())
+                        if isinstance(reset, datetime)
+                        else "desconhecido"
                     )
+                    details.append(f"{name}: {percent:g}% usado; reset {reset_text}")
                 else:
                     details.append(f"{name}: quota desconhecida; reset desconhecido")
             rows.append(
@@ -690,6 +729,8 @@ class HudWindow(QWidget):
                     "label": name,
                     "percent": percent,
                     "reset_at": reset,
+                    "reset_state": reset_state,
+                    "observed_at": observed_at,
                     "visible": visible,
                 }
             )
@@ -698,6 +739,8 @@ class HudWindow(QWidget):
                     "label": name,
                     "percent": percent,
                     "reset_at": reset,
+                    "reset_state": reset_state,
+                    "observed_at": observed_at,
                     "visible": visible,
                 }
             )
@@ -756,9 +799,17 @@ class HudWindow(QWidget):
                 continue
             percent = window.get("percent")
             reset = window.get("reset_at")
+            reset_state = window.get("reset_state", "unknown")
+            observed_at = data.get("observed_at")
             if isinstance(reset, datetime) and reset <= self._clock():
                 value = "quota desconhecida (reset vencido)"
-            elif self._valid_percent(percent, reset, self._clock()):
+            elif self._valid_percent(
+                percent,
+                reset,
+                self._clock(),
+                reset_state=reset_state,
+                observed_at=observed_at,
+            ):
                 value = f"{percent:g}% usado"
             else:
                 value = "quota desconhecida"
@@ -789,10 +840,14 @@ class HudWindow(QWidget):
                     "label": f"{window_name} · {label}",
                     "percent": percent,
                     "reset_at": reset,
+                    "reset_state": reset_state,
+                    "observed_at": observed_at,
                     "visible": self._quota_visibility.get(selected, False),
                 }
             )
-            compact_candidates.append((duration, window_name, label, percent, reset, selected))
+            compact_candidates.append(
+                (duration, window_name, label, percent, reset, selected, reset_state, observed_at)
+            )
         while len(rows) < 2:
             fallback_scope = "primary" if not rows else "secondary"
             rows.append(
@@ -800,6 +855,8 @@ class HudWindow(QWidget):
                     "label": "Janela não informada",
                     "percent": None,
                     "reset_at": None,
+                    "reset_state": "unknown",
+                    "observed_at": None,
                     "visible": self._quota_visibility.get(f"codex_cli_{fallback_scope}", False),
                 }
             )
@@ -822,6 +879,8 @@ class HudWindow(QWidget):
                 "label": item[1],
                 "percent": item[3],
                 "reset_at": item[4],
+                "reset_state": item[6],
+                "observed_at": item[7],
                 "visible": self._quota_visibility.get(item[5], False),
             }
             for item in compact_candidates[:2]
@@ -833,6 +892,8 @@ class HudWindow(QWidget):
                     "label": "Janela não informada",
                     "percent": None,
                     "reset_at": None,
+                    "reset_state": "unknown",
+                    "observed_at": None,
                     "visible": self._quota_visibility.get(f"codex_cli_{fallback_scope}", False),
                 }
             )
@@ -877,6 +938,8 @@ class HudWindow(QWidget):
                 continue
             percent = bucket.get("used_percent")
             reset = bucket.get("reset_at")
+            reset_state = bucket.get("reset_state", "unknown")
+            observed_at = data.get("observed_at")
             model = str(bucket.get("model") or bucket_id)[:48]
             duration = bucket.get("window_minutes")
             window_name = (
@@ -893,12 +956,26 @@ class HudWindow(QWidget):
                     "tooltip": f"{model} · {window_name}",
                     "percent": percent,
                     "reset_at": reset,
+                    "reset_state": reset_state,
+                    "observed_at": observed_at,
                     "visible": self._quota_visibility.get(
                         key, self._quota_visibility.get("antigravity", False)
                     ),
                 }
             )
-            compact_candidates.append((duration, window_name, model, percent, reset, key, window))
+            compact_candidates.append(
+                (
+                    duration,
+                    window_name,
+                    model,
+                    percent,
+                    reset,
+                    key,
+                    window,
+                    reset_state,
+                    observed_at,
+                )
+            )
         while len(quota_rows) < 2:
             quota_rows.append(
                 {
@@ -906,6 +983,8 @@ class HudWindow(QWidget):
                     "tooltip": "Janela não informada",
                     "percent": None,
                     "reset_at": None,
+                    "reset_state": "unknown",
+                    "observed_at": None,
                     "visible": self._quota_visibility.get("antigravity", False),
                 }
             )
@@ -931,6 +1010,8 @@ class HudWindow(QWidget):
                 "tooltip": f"{item[2]} · {item[1]}",
                 "percent": item[3],
                 "reset_at": item[4],
+                "reset_state": item[7],
+                "observed_at": item[8],
                 "visible": self._quota_visibility.get(
                     item[5], self._quota_visibility.get("antigravity", False)
                 ),
@@ -944,6 +1025,8 @@ class HudWindow(QWidget):
                     "tooltip": "Janela não informada",
                     "percent": None,
                     "reset_at": None,
+                    "reset_state": "unknown",
+                    "observed_at": None,
                     "visible": self._quota_visibility.get("antigravity", False),
                 }
             )

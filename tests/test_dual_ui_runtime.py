@@ -69,6 +69,9 @@ def _instrument_service(monkeypatch, data_dir):
             coverage_partial=False,
         )
 
+    def read_antigravity_cli_quota(_cancel):
+        return SimpleNamespace(status="request_failed", buckets=(), observed_at=None)
+
     def read_history(_cancel):
         return {
             "status": "available",
@@ -83,6 +86,7 @@ def _instrument_service(monkeypatch, data_dir):
         "claude": read_claude,
         "codex": read_codex,
         "antigravity_cli": read_antigravity_cli,
+        "antigravity_cli_quota": read_antigravity_cli_quota,
         "claude_history": read_history,
         "codex_history": read_history,
         "antigravity": read_antigravity,
