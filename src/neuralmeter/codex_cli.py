@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-import math
 import os
 import queue
 import re
@@ -15,7 +14,10 @@ import threading
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
+
+from neuralmeter.quota_numbers import bounded_percent, finite_number_to_float, parse_json_decimal
 
 MAX_LINE_BYTES = 16 * 1024
 MAX_STDOUT_BYTES = 64 * 1024
@@ -32,6 +34,7 @@ class CodexWindow:
     limit_id: str = "codex"
     limit_name: str | None = None
     window_minutes: int | None = None
+    reset_state: str = "unknown"
 
 
 @dataclass(frozen=True)
@@ -132,21 +135,28 @@ def _account_state(account: dict) -> str:
     return hmac.new(_IDENTITY_KEY, material, hashlib.sha256).hexdigest()
 
 
-def _parse_time(value: object) -> datetime | None:
-    if isinstance(value, int | float) and not isinstance(value, bool):
-        if not math.isfinite(value) or value < 0:
-            return None
+def _parse_time_state(value: object, *, present: bool = True) -> tuple[datetime | None, str]:
+    if not present or value is None:
+        return None, "absent"
+    if isinstance(value, int | float | Decimal) and not isinstance(value, bool):
+        numeric = finite_number_to_float(value)
+        if numeric is None or numeric < 0:
+            return None, "invalid"
         try:
-            return datetime.fromtimestamp(value, UTC)
+            return datetime.fromtimestamp(numeric, UTC), "valid"
         except (OverflowError, OSError, ValueError):
-            return None
+            return None, "invalid"
     if not isinstance(value, str):
-        return None
+        return None, "invalid"
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        return parsed.astimezone(UTC) if parsed.tzinfo else None
+        return (parsed.astimezone(UTC), "valid") if parsed.tzinfo else (None, "invalid")
     except ValueError:
-        return None
+        return None, "invalid"
+
+
+def _parse_time(value: object) -> datetime | None:
+    return _parse_time_state(value)[0]
 
 
 def parse_rate_limits(value: object) -> tuple[CodexWindow, ...]:
@@ -174,14 +184,7 @@ def parse_rate_limits(value: object) -> tuple[CodexWindow, ...]:
             raw = snapshot.get(scope)
             if not isinstance(raw, dict):
                 continue
-            pct = raw.get("usedPercent")
-            if (
-                isinstance(pct, bool)
-                or not isinstance(pct, int | float)
-                or not math.isfinite(pct)
-                or not 0 <= pct <= 100
-            ):
-                pct = None
+            pct = bounded_percent(raw.get("usedPercent"))
             duration = raw.get("windowDurationMins")
             duration = (
                 duration
@@ -196,14 +199,18 @@ def parse_rate_limits(value: object) -> tuple[CodexWindow, ...]:
                 if isinstance(name, str) and "@" not in name and "\\" not in name
                 else None
             )
+            reset_at, reset_state = _parse_time_state(
+                raw.get("resetsAt"), present="resetsAt" in raw
+            )
             windows.append(
                 CodexWindow(
                     scope,
-                    float(pct) if pct is not None else None,
-                    _parse_time(raw.get("resetsAt")),
+                    pct,
+                    reset_at,
                     limit_id,
                     name[:80] if isinstance(name, str) else None,
                     duration,
+                    reset_state,
                 )
             )
     if not windows:
@@ -292,7 +299,7 @@ def _request(
         if line is None:
             raise ValueError("Codex server closed")
         try:
-            message = json.loads(line)
+            message = json.loads(line, parse_float=parse_json_decimal)
         except (ValueError, UnicodeDecodeError):
             raise ValueError("Malformed Codex RPC response") from None
         if not isinstance(message, dict):

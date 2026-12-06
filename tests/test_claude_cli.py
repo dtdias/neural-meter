@@ -6,6 +6,8 @@ import urllib.error
 from datetime import UTC, datetime
 from email.message import Message
 
+import pytest
+
 from neuralmeter.claude_cli import (
     CliSnapshot,
     QuotaPoller,
@@ -29,6 +31,61 @@ def test_parse_usage_valid_and_unknown():
     assert five.percent == 70
     assert five.reset_at == datetime(2026, 11, 14, 12, tzinfo=UTC)
     assert seven.percent is None and seven.reset_at is None
+
+
+@pytest.mark.parametrize(
+    ("literal", "expected"),
+    [
+        ("0", 0.0),
+        ("1", 1.0),
+        ("1e-400", None),
+        ("-1e-400", None),
+        ("100.00000000000000001", None),
+    ],
+)
+def test_claude_raw_quota_json_preserves_exact_percent_range(
+    tmp_path, monkeypatch, literal, expected
+):
+    credential = tmp_path / "credentials.json"
+    credential.write_text(
+        json.dumps(
+            {
+                "claudeAiOauth": {
+                    "accessToken": "synthetic-token",
+                    "expiresAt": 4102444800000,
+                    "scopes": ["user:profile"],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("neuralmeter.claude_cli.discover_claude", lambda: "claude.exe")
+    monkeypatch.setattr("neuralmeter.claude_cli.cli_auth_status", lambda _path: "authenticated")
+
+    class Response:
+        def geturl(self):
+            return "https://api.anthropic.com/api/oauth/usage"
+
+        def read(self, _size):
+            return (
+                b'{"five_hour":{"utilization":'
+                + literal.encode("ascii")
+                + b'},"seven_day":{"utilization":0}}'
+            )
+
+        def close(self):
+            pass
+
+    class Opener:
+        def open(self, *_args, **_kwargs):
+            return Response()
+
+    snapshot = read_usage(path=credential, opener=Opener())
+
+    assert snapshot.status == "available"
+    assert snapshot.five_hour.percent == expected
+    assert snapshot.seven_day.percent == 0
+    assert isinstance(snapshot.five_hour.percent, float | type(None))
 
 
 def test_timestamp_rejects_invalid_values():

@@ -30,10 +30,12 @@ def _install_synthetic_readers(monkeypatch, web, overrides):
     def fallback(_cancel):
         return None
 
+    readers = {source: overrides.get(source, fallback) for source in web.SOURCES}
+    readers["antigravity_cli_quota"] = overrides.get("antigravity_cli_quota", fallback)
     monkeypatch.setattr(
         web._SourceService,
         "_readers",
-        staticmethod(lambda: {source: overrides.get(source, fallback) for source in web.SOURCES}),
+        staticmethod(lambda: readers),
     )
     monkeypatch.setattr(web._SourceService, "_identity_readers", staticmethod(lambda: {}))
 
@@ -388,20 +390,20 @@ def test_owned_worker_enforces_normal_interval_and_keeps_floor_across_reconsent(
     [
         (60, 60.0),
         (90.5, 90.5),
-        (1, 60.0),
+        (1, 1.0),
         (3601, 3600.0),
-        (0, 60.0),
-        (-5, 60.0),
-        (float("inf"), 60.0),
-        (float("nan"), 60.0),
-        (True, 60.0),
-        ("60", 60.0),
-        (10**10000, 60.0),
+        (0, None),
+        (-5, None),
+        (float("inf"), None),
+        (float("nan"), None),
+        (True, None),
+        ("60", None),
+        (10**10000, None),
     ],
     ids=[
         "normal",
         "fractional",
-        "below-min",
+        "small-valid",
         "above-max",
         "zero",
         "negative",
@@ -620,9 +622,7 @@ def test_antigravity_startup_consent_matrix_preserves_stored_scope(
     )
     monkeypatch.setattr(web._SourceService, "_identity_readers", staticmethod(lambda: {}))
     quota_allowed = legacy_quota if auto_mode == "absent" else auto_mode is True
-    history_allowed = (
-        legacy_history if auto_mode == "absent" else auto_mode is True and legacy_history
-    )
+    history_allowed = legacy_history
     service = web._SourceService(tmp_path)
     try:
         assert service.workers["antigravity"] is service.workers["antigravity_cli"]
@@ -678,6 +678,9 @@ def test_antigravity_unified_consent_keeps_history_opt_in_separate_and_clears_bo
                 "claude": lambda _cancel: None,
                 "codex": lambda _cancel: None,
                 "antigravity": quota_reader,
+                "antigravity_cli_quota": lambda _cancel: SimpleNamespace(
+                    status="quota_unsupported", usage_attempted=False
+                ),
                 "antigravity_cli": history_reader,
                 "claude_history": lambda _cancel: None,
                 "codex_history": lambda _cancel: None,
@@ -707,6 +710,341 @@ def test_antigravity_unified_consent_keeps_history_opt_in_separate_and_clears_bo
         assert settings["antigravity_auto_enabled"] is False
         assert settings["antigravity_enabled"] is False
         assert settings.get("antigravity_cli_usage_enabled") is not True
+    finally:
+        service.close()
+
+
+def test_agy_usage_runs_only_after_explicit_consent_not_automatic_polling(tmp_path, monkeypatch):
+    import neuralmeter.web as web
+
+    monkeypatch.setattr(web, "SOURCE_POLL_INTERVAL_SECONDS", 0.02)
+    cli_calls = []
+    ide_calls = []
+    now = datetime.now(UTC)
+    bucket = SimpleNamespace(
+        bucket_id="cli-zero",
+        model="gemini-2.5-pro",
+        window="5h",
+        used_percent=0,
+        reset_at=None,
+        reset_state="absent",
+    )
+    cli_result = SimpleNamespace(
+        status="available",
+        buckets=[bucket],
+        observed_at=now,
+        identity=None,
+        coverage_partial=False,
+    )
+
+    def cli_quota(_cancel):
+        cli_calls.append("usage")
+        return cli_result
+
+    def ide_quota(_cancel):
+        ide_calls.append("ide")
+        return SimpleNamespace(
+            status="available",
+            buckets=[bucket],
+            observed_at=datetime.now(UTC),
+            identity=None,
+            coverage_partial=False,
+        )
+
+    monkeypatch.setattr(
+        web._SourceService,
+        "_readers",
+        staticmethod(
+            lambda: {
+                "claude": lambda _cancel: None,
+                "codex": lambda _cancel: None,
+                "antigravity": ide_quota,
+                "antigravity_cli_quota": cli_quota,
+                "antigravity_cli": lambda _cancel: {"status": "no_local_data"},
+                "claude_history": lambda _cancel: None,
+                "codex_history": lambda _cancel: None,
+            }
+        ),
+    )
+    monkeypatch.setattr(web._SourceService, "_identity_readers", staticmethod(lambda: {}))
+    service = web._SourceService(tmp_path)
+    try:
+        assert cli_calls == []
+        service.set_consent("antigravity_auto", True)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and not cli_calls:
+            time.sleep(0.005)
+        assert cli_calls == ["usage"]
+        deadline = time.monotonic() + 2
+        quota = service.get_snapshot()["sources"]["antigravity"]
+        while time.monotonic() < deadline:
+            buckets = quota.get("buckets", [])
+            if buckets and buckets[0]["used_percent"] == 0:
+                break
+            time.sleep(0.005)
+            quota = service.get_snapshot()["sources"]["antigravity"]
+        assert quota["buckets"][0]["used_percent"] == 0
+        time.sleep(0.1)
+        assert cli_calls == ["usage"]
+        assert ide_calls == []
+
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            outcome = service.request_refresh("antigravity")
+            if outcome == "queued":
+                break
+            time.sleep(0.01)
+        assert outcome == "queued"
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and len(cli_calls) < 2:
+            time.sleep(0.005)
+        assert cli_calls == ["usage", "usage"]
+        time.sleep(0.1)
+        assert cli_calls == ["usage", "usage"]
+    finally:
+        service.close()
+
+
+@pytest.mark.parametrize("status", ["cli_not_installed", "quota_unsupported"])
+def test_agy_preexecution_unavailability_falls_back_to_authorized_ide_quota(
+    tmp_path, monkeypatch, status
+):
+    import neuralmeter.web as web
+
+    cli_calls = []
+    ide_calls = []
+    now = datetime.now(UTC)
+
+    def cli_quota(_cancel):
+        cli_calls.append("usage")
+        return SimpleNamespace(
+            status=status,
+            usage_attempted=False,
+            buckets=(),
+            observed_at=None,
+        )
+
+    def ide_quota(_cancel):
+        ide_calls.append("ide")
+        return SimpleNamespace(
+            status="available",
+            buckets=[
+                SimpleNamespace(
+                    bucket_id="ide-week",
+                    model="gemini-2.5-pro",
+                    window="weekly",
+                    used_percent=37,
+                    reset_at=now + timedelta(hours=2),
+                    reset_state="valid",
+                )
+            ],
+            observed_at=datetime.now(UTC),
+            identity=None,
+            coverage_partial=False,
+        )
+
+    monkeypatch.setattr(
+        web._SourceService,
+        "_readers",
+        staticmethod(
+            lambda: {
+                "claude": lambda _cancel: None,
+                "codex": lambda _cancel: None,
+                "antigravity": ide_quota,
+                "antigravity_cli_quota": cli_quota,
+                "antigravity_cli": lambda _cancel: {"status": "not_connected"},
+                "claude_history": lambda _cancel: None,
+                "codex_history": lambda _cancel: None,
+            }
+        ),
+    )
+    monkeypatch.setattr(web._SourceService, "_identity_readers", staticmethod(lambda: {}))
+    service = web._SourceService(tmp_path)
+    try:
+        service.set_consent("antigravity_auto", True)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and not ide_calls:
+            time.sleep(0.005)
+        snapshot = service.get_snapshot()["sources"]["antigravity"]
+        assert cli_calls == ["usage"]
+        assert ide_calls
+        assert snapshot["status"] == "available"
+        assert snapshot["buckets"][0]["used_percent"] == 37
+        assert service.antigravity_quota_source == "ide"
+    finally:
+        service.close()
+
+
+def test_agy_history_refresh_requires_only_history_consent_and_never_reads_quota(
+    tmp_path, monkeypatch
+):
+    import neuralmeter.web as web
+
+    settings = {
+        "antigravity_auto_enabled": False,
+        "antigravity_enabled": False,
+    }
+    (tmp_path / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
+    calls = []
+
+    def quota_reader(_cancel):
+        calls.append("ide")
+        return SimpleNamespace(status="available", buckets=[], observed_at=datetime.now(UTC))
+
+    def cli_reader(_cancel):
+        calls.append("cli")
+        return SimpleNamespace(status="request_failed", usage_attempted=True)
+
+    def history_reader(_cancel):
+        calls.append("history")
+        return {"status": "no_local_data", "models": [], "periods": {}}
+
+    monkeypatch.setattr(web, "SOURCE_POLL_INTERVAL_SECONDS", 30.0)
+    monkeypatch.setattr(
+        web._SourceService,
+        "_readers",
+        staticmethod(
+            lambda: {
+                "claude": lambda _cancel: None,
+                "codex": lambda _cancel: None,
+                "antigravity": quota_reader,
+                "antigravity_cli_quota": cli_reader,
+                "antigravity_cli": history_reader,
+                "claude_history": lambda _cancel: None,
+                "codex_history": lambda _cancel: None,
+            }
+        ),
+    )
+    monkeypatch.setattr(web._SourceService, "_identity_readers", staticmethod(lambda: {}))
+    service = web._SourceService(tmp_path)
+    try:
+        service.set_consent("antigravity_cli", True)
+        worker = service.workers["antigravity"]
+        assert worker is service.workers["antigravity_cli"]
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and "history" not in calls:
+            time.sleep(0.005)
+        assert calls == ["history"]
+        assert service.request_refresh("antigravity") == "not_authorized"
+        _wait_for_worker_idle(worker)
+        with worker.condition:
+            worker.next_read_at = 0
+        assert service.request_refresh("antigravity_cli") == "queued"
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and calls.count("history") < 2:
+            time.sleep(0.005)
+        assert calls == ["history", "history"]
+        assert service.get_snapshot()["sources"]["antigravity"]["consent"] is False
+        assert service.get_snapshot()["sources"]["antigravity_cli"]["consent"] is True
+        persisted = json.loads((tmp_path / "settings.json").read_text(encoding="utf-8"))
+        assert persisted["antigravity_auto_enabled"] is False
+        assert persisted["antigravity_cli_usage_enabled"] is True
+    finally:
+        service.close()
+
+
+def test_agy_quota_refresh_does_not_read_history_without_history_consent(tmp_path, monkeypatch):
+    import neuralmeter.web as web
+
+    (tmp_path / "settings.json").write_text(
+        json.dumps({"antigravity_auto_enabled": True, "antigravity_enabled": True}),
+        encoding="utf-8",
+    )
+    calls = []
+
+    def quota_reader(_cancel):
+        calls.append("ide")
+        return SimpleNamespace(status="available", buckets=[], observed_at=datetime.now(UTC))
+
+    def cli_reader(_cancel):
+        calls.append("cli")
+        return SimpleNamespace(status="request_failed", usage_attempted=True)
+
+    def history_reader(_cancel):
+        calls.append("history")
+        return {"status": "no_local_data", "models": [], "periods": {}}
+
+    monkeypatch.setattr(web, "SOURCE_POLL_INTERVAL_SECONDS", 30.0)
+    monkeypatch.setattr(
+        web._SourceService,
+        "_readers",
+        staticmethod(
+            lambda: {
+                "claude": lambda _cancel: None,
+                "codex": lambda _cancel: None,
+                "antigravity": quota_reader,
+                "antigravity_cli_quota": cli_reader,
+                "antigravity_cli": history_reader,
+                "claude_history": lambda _cancel: None,
+                "codex_history": lambda _cancel: None,
+            }
+        ),
+    )
+    monkeypatch.setattr(web._SourceService, "_identity_readers", staticmethod(lambda: {}))
+    service = web._SourceService(tmp_path)
+    try:
+        worker = service.workers["antigravity"]
+        _wait_for_worker_idle(worker)
+        assert calls == ["ide"]
+        assert service.request_refresh("antigravity_cli") == "not_authorized"
+        with worker.condition:
+            worker.next_read_at = 0
+        assert service.request_refresh("antigravity") == "queued"
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and "cli" not in calls:
+            time.sleep(0.005)
+        assert calls == ["ide", "cli"]
+        assert service.get_snapshot()["sources"]["antigravity_cli"]["consent"] is False
+    finally:
+        service.close()
+
+
+@pytest.mark.parametrize(
+    ("status", "retry_after"),
+    [("request_failed", None), ("unknown", None), ("rate_limited", 120)],
+)
+def test_agy_postexecution_failures_never_fallback_and_only_typed_retry_sets_backoff(
+    tmp_path, monkeypatch, status, retry_after
+):
+    import neuralmeter.web as web
+
+    monkeypatch.setattr(web, "SOURCE_POLL_INTERVAL_SECONDS", 30.0)
+    calls = []
+
+    def cli_reader(_cancel):
+        calls.append("cli")
+        return SimpleNamespace(
+            status=status,
+            retry_after=retry_after,
+            usage_attempted=True,
+            buckets=(),
+            observed_at=None,
+        )
+
+    def ide_reader(_cancel):
+        calls.append("ide")
+        return SimpleNamespace(status="available", buckets=[], observed_at=datetime.now(UTC))
+
+    _install_synthetic_readers(
+        monkeypatch,
+        web,
+        {"antigravity_cli_quota": cli_reader, "antigravity": ide_reader},
+    )
+    service = web._SourceService(tmp_path)
+    try:
+        service.set_consent("antigravity_auto", True)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and not calls:
+            time.sleep(0.005)
+        assert calls == ["cli"]
+        worker = service.workers["antigravity"]
+        _wait_for_worker_idle(worker)
+        if retry_after is None:
+            assert worker.rate_limited_until == 0.0
+        else:
+            assert worker.rate_limited_until - time.monotonic() > retry_after - 1.0
+        assert service.request_refresh("antigravity") == "cooldown"
+        assert calls == ["cli"]
     finally:
         service.close()
 
@@ -1614,6 +1952,23 @@ def test_snapshot_payload_key_inventory_is_explicit():
     assert api_keys == web._SOURCE_DATA_FIELDS | web._SOURCE_METADATA_FIELDS
 
 
+def test_antigravity_supported_cli_discovery_state_is_accepted_and_not_quota(tmp_path, monkeypatch):
+    import neuralmeter.web as web
+
+    _install_synthetic_readers(monkeypatch, web, {})
+    service = web._SourceService(tmp_path)
+    try:
+        service.set_discovery_state("antigravity_cli", "quota_supported", "1.5.25")
+        source = service.get_snapshot()["sources"]["antigravity"]
+        assert source["discovery_status"] == "quota_supported"
+        assert source["version"] == "1.5.25"
+        assert source["installed"] is True
+        assert source["status"] == "unknown"
+        assert source["quotas"] == []
+    finally:
+        service.close()
+
+
 @pytest.mark.parametrize(
     ("reset_at", "expired"),
     [
@@ -1710,6 +2065,411 @@ def test_missing_reset_is_unknown_for_all_official_quota_dtos_and_hud():
     assert hud["claude"]["five_hour"]["percent"] is None
     assert hud["codex"]["windows"][0]["percent"] is None
     assert hud["antigravity"]["buckets"][0]["used_percent"] is None
+
+
+def test_fresh_explicit_zero_without_reset_survives_snapshot_and_hud(tmp_path, monkeypatch):
+    import neuralmeter.web as web
+    from neuralmeter.ui.app import _hud_payloads_from_snapshot
+
+    now = datetime(2026, 12, 5, 12, tzinfo=UTC)
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz) if tz else now.replace(tzinfo=None)
+
+    monkeypatch.setattr(web, "datetime", FixedDateTime)
+    _install_synthetic_readers(monkeypatch, web, {})
+    observed_zero = SimpleNamespace(percent=0, reset_at=None, reset_state="absent")
+    dtos = {
+        "claude": web._claude_dto(
+            SimpleNamespace(
+                status="available",
+                auth_status="authenticated",
+                five_hour=observed_zero,
+                seven_day=observed_zero,
+                observed_at=now,
+            )
+        ),
+        "codex": web._codex_dto(
+            SimpleNamespace(
+                status="available",
+                windows=[
+                    SimpleNamespace(
+                        scope="primary",
+                        percent=0,
+                        reset_at=None,
+                        reset_state="absent",
+                        window_minutes=300,
+                    )
+                ],
+                observed_at=now,
+                coverage_partial=False,
+            )
+        ),
+        "antigravity": web._antigravity_dto(
+            SimpleNamespace(
+                status="available",
+                buckets=[
+                    SimpleNamespace(
+                        bucket_id="zero",
+                        model="gemini-2.5-pro",
+                        window="5h",
+                        used_percent=0,
+                        reset_at=None,
+                        reset_state="absent",
+                    )
+                ],
+                observed_at=now,
+                identity=None,
+                coverage_partial=False,
+            )
+        ),
+    }
+    service = web._SourceService(tmp_path, monotonic=lambda: 50.0)
+    try:
+        for source, dto in dtos.items():
+            service.snapshot["sources"][source].update(dto)
+            service.settings[web.CONSENT_KEYS[source]] = True
+            service.snapshot_observed_mono[source] = 50.0
+
+        snapshot = service.get_snapshot()
+        hud = _hud_payloads_from_snapshot(snapshot)
+
+        assert snapshot["sources"]["claude"]["quotas"][0]["percent"] == 0
+        assert snapshot["sources"]["codex"]["quotas"][0]["percent"] == 0
+        assert snapshot["sources"]["antigravity"]["buckets"][0]["used_percent"] == 0
+        assert hud["claude"]["five_hour"]["percent"] == 0
+        assert hud["claude"]["five_hour"]["reset_state"] == "absent"
+        assert hud["codex"]["windows"][0]["percent"] == 0
+        assert hud["codex"]["windows"][0]["reset_state"] == "absent"
+        assert hud["antigravity"]["buckets"][0]["used_percent"] == 0
+        assert hud["antigravity"]["buckets"][0]["reset_state"] == "absent"
+    finally:
+        service.close()
+
+
+@pytest.mark.parametrize(
+    ("remaining", "reset_kind", "expected_percent"),
+    [
+        (0.99999, "absent", None),
+        (0.99999, "null", None),
+        (0.99999, "future", 0.001),
+        (1.0, "absent", 0),
+        (0.0, "future", 100),
+    ],
+)
+def test_agy_precision_survives_service_api_dashboard_and_hud(
+    tmp_path, monkeypatch, remaining, reset_kind, expected_percent
+):
+    import neuralmeter.web as web
+    from neuralmeter.antigravity_cli import parse_agy_usage
+    from neuralmeter.ui.app import _hud_payloads_from_snapshot
+
+    now = datetime.now(UTC)
+    bucket = {
+        "id": "precision",
+        "name": "Precision",
+        "window": "5h",
+        "remaining_fraction": remaining,
+    }
+    if reset_kind == "null":
+        bucket["reset_time"] = None
+    elif reset_kind == "future":
+        bucket["reset_time"] = (now + timedelta(days=1)).isoformat()
+    parsed = parse_agy_usage(
+        {
+            "status": "success",
+            "command": {
+                "name": "usage",
+                "data": {"groups": [{"name": "quota", "buckets": [bucket]}]},
+            },
+        }
+    )
+    assert parsed is not None
+    buckets, partial = parsed
+    calls = []
+    ide_calls = []
+
+    def cli_reader(_cancel):
+        calls.append("cli")
+        return SimpleNamespace(
+            status="available",
+            buckets=buckets,
+            observed_at=now,
+            identity=None,
+            coverage_partial=partial,
+        )
+
+    def ide_reader(_cancel):
+        ide_calls.append("ide")
+        return SimpleNamespace(status="not_connected", buckets=(), observed_at=None, identity=None)
+
+    _install_synthetic_readers(
+        monkeypatch,
+        web,
+        {"antigravity_cli_quota": cli_reader, "antigravity": ide_reader},
+    )
+    dashboard = LocalDashboard(port=0, data_dir=tmp_path)
+    dashboard.start(open_browser=False)
+    try:
+        dashboard.service.set_consent("antigravity_auto", True)
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            state = dashboard.service.get_snapshot()["sources"]["antigravity"]
+            if state["status"] == "available" and state["observed_at"] is not None:
+                break
+            time.sleep(0.005)
+        else:
+            raise AssertionError("synthetic Antigravity quota did not publish")
+
+        with urlopen(dashboard.url + "api/snapshot") as response:
+            api_snapshot = json.loads(response.read())
+        source = api_snapshot["sources"]["antigravity"]
+        hud = _hud_payloads_from_snapshot(api_snapshot)["antigravity"]
+
+        if expected_percent is None:
+            assert source["buckets"][0]["used_percent"] is None
+            assert hud["buckets"][0]["used_percent"] is None
+        else:
+            assert source["buckets"][0]["used_percent"] == pytest.approx(expected_percent)
+            assert hud["buckets"][0]["used_percent"] == pytest.approx(expected_percent)
+        assert source["buckets"][0]["reset_state"] == (
+            "valid" if reset_kind == "future" else "absent"
+        )
+        assert calls == ["cli"]
+        assert ide_calls == []
+    finally:
+        dashboard.close()
+
+
+@pytest.mark.parametrize(
+    ("literal", "reset", "expected_percent"),
+    [
+        ("1", "absent", 0.0),
+        ("0", "future", 100.0),
+        ("0.99999999999999999", "absent", None),
+        ("0.99999999999999999", "future", None),
+        ("1.00000000000000001", "future", None),
+        ("1e-400", "future", None),
+    ],
+)
+def test_agy_exact_raw_fraction_remains_sanitized_through_api_and_hud(
+    tmp_path, monkeypatch, literal, reset, expected_percent
+):
+    import neuralmeter.web as web
+    from neuralmeter.antigravity_cli import (
+        AntigravityCliDiscovery,
+        _UsageProcessResult,
+        read_antigravity_cli_quota,
+    )
+    from neuralmeter.ui.app import _hud_payloads_from_snapshot
+
+    executable = tmp_path / "agy.exe"
+    executable.touch()
+    reset_field = {
+        "absent": b"",
+        "future": b',"reset_time":"2027-06-01T00:00:00Z"',
+    }[reset]
+    raw_json = (
+        b'{"status":"success","command":{"name":"usage","data":{"groups":[{'
+        b'"name":"quota","buckets":[{"id":"raw","name":"Raw",'
+        b'"window":"5h","remaining_fraction":' + literal.encode("ascii") + reset_field + b"}]}]}}}"
+    )
+    monkeypatch.setattr(
+        "neuralmeter.antigravity_cli._run_usage_process",
+        lambda *_args, **_kwargs: _UsageProcessResult("complete", raw_json, b"", 0, True),
+    )
+
+    def cli_reader(_cancel):
+        return read_antigravity_cli_quota(
+            discovery=AntigravityCliDiscovery(executable.resolve(), "1.5.25")
+        )
+
+    (tmp_path / "service").mkdir()
+    _install_synthetic_readers(
+        monkeypatch,
+        web,
+        {"antigravity_cli_quota": cli_reader},
+    )
+    dashboard = LocalDashboard(port=0, data_dir=tmp_path / "service")
+    dashboard.start(open_browser=False)
+    try:
+        dashboard.service.set_consent("antigravity_auto", True)
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            source = dashboard.service.get_snapshot()["sources"]["antigravity"]
+            if source["status"] == "available" and source["observed_at"] is not None:
+                break
+            time.sleep(0.005)
+        else:
+            raise AssertionError("synthetic raw quota did not publish")
+
+        with urlopen(dashboard.url + "api/snapshot") as response:
+            api_snapshot = json.loads(response.read())
+        source = api_snapshot["sources"]["antigravity"]
+        hud = _hud_payloads_from_snapshot(api_snapshot)["antigravity"]
+        api_percent = source["buckets"][0]["used_percent"]
+        hud_percent = hud["buckets"][0]["used_percent"]
+        assert api_percent == expected_percent
+        assert hud_percent == expected_percent
+        assert api_percent is None or type(api_percent) in {int, float}
+        assert hud_percent is None or type(hud_percent) in {int, float}
+        assert source["buckets"][0]["reset_state"] == ("valid" if reset == "future" else "absent")
+    finally:
+        dashboard.close()
+
+
+def test_rejected_nonfinite_agy_reset_fails_closed_without_ide_fallback(tmp_path, monkeypatch):
+    import neuralmeter.web as web
+    from neuralmeter.ui.app import _hud_payloads_from_snapshot
+
+    calls = []
+    ide_calls = []
+
+    def cli_reader(_cancel):
+        calls.append("cli")
+        return SimpleNamespace(
+            status="quota_unsupported",
+            usage_attempted=True,
+            buckets=(),
+            observed_at=None,
+        )
+
+    def ide_reader(_cancel):
+        ide_calls.append("ide")
+        return SimpleNamespace(
+            status="quota_unavailable",
+            buckets=(),
+            observed_at=None,
+            identity=None,
+            coverage_partial=False,
+        )
+
+    _install_synthetic_readers(
+        monkeypatch,
+        web,
+        {"antigravity_cli_quota": cli_reader, "antigravity": ide_reader},
+    )
+    dashboard = LocalDashboard(port=0, data_dir=tmp_path)
+    dashboard.start(open_browser=False)
+    try:
+        dashboard.service.set_consent("antigravity_auto", True)
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and not calls:
+            time.sleep(0.005)
+        assert calls == ["cli"]
+        assert ide_calls == []
+        with urlopen(dashboard.url + "api/snapshot") as response:
+            api_snapshot = json.loads(response.read())
+        source = api_snapshot["sources"]["antigravity"]
+        hud = _hud_payloads_from_snapshot(api_snapshot)["antigravity"]
+        assert source["status"] == "quota_unsupported"
+        assert source["buckets"] == []
+        assert source["quotas"] == []
+        assert hud["buckets"] == []
+    finally:
+        dashboard.close()
+
+
+def test_agy_cli_zero_requires_fresh_absent_reset_and_nonzero_requires_valid_reset(monkeypatch):
+    import neuralmeter.web as web
+
+    now = datetime(2026, 12, 5, 12, tzinfo=UTC)
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz) if tz else now.replace(tzinfo=None)
+
+    monkeypatch.setattr(web, "datetime", FixedDateTime)
+    buckets = [
+        SimpleNamespace(
+            bucket_id="zero-absent",
+            model="synthetic-model",
+            window="5h",
+            used_percent=0,
+            reset_at=None,
+            reset_state="absent",
+        ),
+        SimpleNamespace(
+            bucket_id="zero-invalid",
+            model="synthetic-model",
+            window="weekly",
+            used_percent=0,
+            reset_at=None,
+            reset_state="invalid",
+        ),
+        SimpleNamespace(
+            bucket_id="zero-expired",
+            model="synthetic-model",
+            window="5h",
+            used_percent=0,
+            reset_at=now - timedelta(seconds=1),
+            reset_state="valid",
+        ),
+        SimpleNamespace(
+            bucket_id="nonzero-absent",
+            model="synthetic-model",
+            window="weekly",
+            used_percent=33,
+            reset_at=None,
+            reset_state="absent",
+        ),
+    ]
+
+    dto = web._antigravity_dto(
+        SimpleNamespace(
+            status="available",
+            buckets=buckets,
+            observed_at=now,
+            identity=None,
+            coverage_partial=False,
+        )
+    )
+
+    assert [item["used_percent"] for item in dto["buckets"]] == [0, None, None, None]
+    assert [item["reset_state"] for item in dto["buckets"]] == [
+        "absent",
+        "invalid",
+        "expired",
+        "absent",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("reset_state", "observed_at", "reset_at", "expected"),
+    [
+        ("absent", datetime(2026, 12, 5, 12, tzinfo=UTC), None, 0),
+        ("absent", datetime(2026, 12, 5, 11, 57, 59, tzinfo=UTC), None, None),
+        ("absent", datetime(2026, 12, 5, 12, 0, 1, tzinfo=UTC), None, None),
+        ("invalid", datetime(2026, 12, 5, 12, tzinfo=UTC), None, None),
+        (
+            "absent",
+            datetime(2026, 12, 5, 12, tzinfo=UTC),
+            datetime(2026, 12, 5, 11, 59, 59, tzinfo=UTC),
+            None,
+        ),
+    ],
+)
+def test_zero_without_reset_requires_fresh_observation_and_absent_reset(
+    reset_state, observed_at, reset_at, expected
+):
+    import neuralmeter.web as web
+
+    now = datetime(2026, 12, 5, 12, tzinfo=UTC)
+
+    result = web._quota_window(
+        0,
+        reset_at,
+        now,
+        reset_state=reset_state,
+        observed_at=observed_at,
+    )
+
+    assert result["percent"] == expected
+    if reset_at is not None:
+        assert result["expired"] is True
 
 
 @pytest.mark.parametrize(
@@ -2305,3 +3065,424 @@ def test_mutation_requires_same_origin_session_and_csrf(tmp_path, monkeypatch):
         assert persisted["antigravity_cli_usage_enabled"] is False
     finally:
         dashboard.close()
+
+
+def test_agy_cli_failure_blocks_automatic_fallback_until_explicit_quota_retry(
+    tmp_path, monkeypatch
+):
+    import neuralmeter.web as web
+
+    monkeypatch.setattr(web, "SOURCE_POLL_INTERVAL_SECONDS", 0.03)
+    calls = []
+    history_calls = []
+
+    def cli_reader(_cancel):
+        calls.append("cli")
+        return SimpleNamespace(status="request_failed", usage_attempted=True)
+
+    def ide_reader(_cancel):
+        calls.append("ide")
+        return SimpleNamespace(status="available", buckets=[], observed_at=datetime.now(UTC))
+
+    def history_reader(_cancel):
+        history_calls.append("history")
+        return {"status": "no_local_data", "models": [], "periods": {}}
+
+    _install_synthetic_readers(
+        monkeypatch,
+        web,
+        {
+            "antigravity_cli_quota": cli_reader,
+            "antigravity": ide_reader,
+            "antigravity_cli": history_reader,
+        },
+    )
+    service = web._SourceService(tmp_path)
+    try:
+        service.set_consent("antigravity_auto", True)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and not calls:
+            time.sleep(0.005)
+        assert calls == ["cli"]
+        time.sleep(0.12)
+        assert calls == ["cli"]
+        assert service._agy_cli_quota_failure_blocked is True
+
+        with service.snapshot_lock:
+            service.snapshot["sources"]["antigravity"]["status"] = "available"
+            service.snapshot_observed_mono["antigravity"] = (
+                service.monotonic() - web.SOURCE_SNAPSHOT_TTL_SECONDS - 1
+            )
+        assert service.get_snapshot()["sources"]["antigravity"]["status"] == "unknown"
+        assert service._agy_cli_quota_failure_blocked is True
+
+        worker = service.workers["antigravity"]
+        generation = worker.current_generation()
+        service.identity_initialized["antigravity"] = True
+        service.identity_baselines["antigravity"] = "old-identity"
+        service._observe_identity("antigravity", "new-identity", generation)
+        assert service._agy_cli_quota_failure_blocked is True
+
+        service.set_consent("antigravity_cli", True)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and not history_calls:
+            time.sleep(0.005)
+        assert history_calls == ["history"]
+        assert calls == ["cli"]
+        assert service._agy_cli_quota_failure_blocked is True
+
+        _wait_for_worker_idle(worker)
+        with worker.condition:
+            while time.monotonic() < worker.next_read_at:
+                time.sleep(0.001)
+            assert service.request_refresh("antigravity") == "queued"
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and calls.count("cli") < 2:
+            time.sleep(0.005)
+        assert calls == ["cli", "cli"]
+        time.sleep(0.08)
+        assert calls == ["cli", "cli"]
+        assert service._agy_cli_quota_failure_blocked is True
+    finally:
+        service.close()
+
+
+def test_pending_antigravity_refresh_rejects_second_scope_without_overwrite(tmp_path, monkeypatch):
+    import neuralmeter.web as web
+
+    _install_synthetic_readers(monkeypatch, web, {})
+    service = web._SourceService(tmp_path)
+    worker = service.workers["antigravity"]
+    try:
+        service.settings["antigravity_auto_enabled"] = True
+        service.settings["antigravity_enabled"] = True
+        service.settings["antigravity_cli_usage_enabled"] = True
+        with worker.condition:
+            worker.enabled = True
+            worker.refresh_requested = True
+            worker.explicit_refresh_requested = False
+            worker.refresh_scope = None
+            assert service.request_refresh_many(("antigravity_cli",)) == {
+                "antigravity_cli": "queued"
+            }
+            assert worker.refresh_scope == "history"
+            assert service.request_refresh_many(("antigravity",)) == {"antigravity": "in_progress"}
+            assert worker.refresh_scope == "history"
+
+            worker.refresh_requested = False
+            worker.refresh_request_pending = False
+            worker.explicit_refresh_requested = False
+            worker.refresh_scope = None
+            assert service.request_refresh_many(("antigravity", "antigravity_cli")) == {
+                "antigravity": "queued",
+                "antigravity_cli": "queued",
+            }
+            assert worker.refresh_scope == "both"
+    finally:
+        service.close()
+
+
+@pytest.mark.parametrize(
+    ("queued_source", "enabled_source", "expected_scope"),
+    [
+        ("antigravity", "antigravity_cli", "both"),
+        ("antigravity_cli", "antigravity_auto", "both"),
+    ],
+)
+def test_antigravity_pending_scope_survives_independent_consent_reconfigure(
+    tmp_path, monkeypatch, queued_source, enabled_source, expected_scope
+):
+    import neuralmeter.web as web
+
+    calls = []
+    quota_read = threading.Event()
+    history_read = threading.Event()
+
+    def quota_reader(_cancel):
+        calls.append("quota")
+        quota_read.set()
+        return SimpleNamespace(
+            status="available",
+            buckets=(),
+            observed_at=datetime.now(UTC),
+            auth_status="authenticated",
+            usage_attempted=True,
+            retry_after=None,
+        )
+
+    def history_reader(_cancel):
+        calls.append("history")
+        history_read.set()
+        return {"status": "no_local_data", "models": [], "periods": {}, "totals": {}}
+
+    _install_synthetic_readers(
+        monkeypatch,
+        web,
+        {"antigravity_cli_quota": quota_reader, "antigravity_cli": history_reader},
+    )
+    service = web._SourceService(tmp_path)
+    worker = service.workers["antigravity"]
+    try:
+        initial = {
+            "antigravity_auto_enabled": queued_source == "antigravity",
+            "antigravity_enabled": queued_source == "antigravity",
+            "antigravity_cli_usage_enabled": queued_source == "antigravity_cli",
+        }
+        if enabled_source == "antigravity_cli":
+            initial["antigravity_auto_enabled"] = True
+            initial["antigravity_enabled"] = True
+        else:
+            initial["antigravity_cli_usage_enabled"] = True
+        with worker.condition:
+            service.update_settings(initial)
+            worker.enabled = True
+            assert service.request_refresh_many((queued_source,))[queued_source] == "queued"
+            assert worker.refresh_request_pending is True
+            assert service.set_consent(enabled_source, True) is None
+            assert worker.refresh_scope == expected_scope
+            assert worker.refresh_request_pending is True
+            assert worker.explicit_refresh_requested is True
+            assert worker.explicit_quota_refresh_requested is True
+
+        assert quota_read.wait(2)
+        assert history_read.wait(2)
+        _wait_for_worker_idle(worker)
+        assert sorted(calls) == ["history", "quota"]
+    finally:
+        service.close()
+
+
+def test_antigravity_history_intent_does_not_gain_explicit_quota_on_auto_reconfigure(
+    tmp_path, monkeypatch
+):
+    import neuralmeter.web as web
+
+    calls = []
+    history_read = threading.Event()
+
+    def quota_reader(_cancel):
+        calls.append("quota")
+        raise AssertionError("history intent must not invoke quota CLI")
+
+    def history_reader(_cancel):
+        calls.append("history")
+        history_read.set()
+        return {"status": "no_local_data", "models": [], "periods": {}, "totals": {}}
+
+    _install_synthetic_readers(
+        monkeypatch,
+        web,
+        {"antigravity_cli_quota": quota_reader, "antigravity_cli": history_reader},
+    )
+    service = web._SourceService(tmp_path)
+    worker = service.workers["antigravity"]
+    received = []
+    original_reader = worker.reader
+
+    def capture_reader(cancel_event, **kwargs):
+        received.append(kwargs)
+        return original_reader(cancel_event, **kwargs)
+
+    worker.reader = capture_reader
+    try:
+        with worker.condition:
+            service.update_settings(
+                {
+                    "antigravity_auto_enabled": True,
+                    "antigravity_enabled": True,
+                    "antigravity_cli_usage_enabled": True,
+                }
+            )
+            worker.enabled = True
+            assert service.request_refresh_many(("antigravity_cli",))["antigravity_cli"] == "queued"
+            generation = worker.reconfigure(
+                True,
+                force=True,
+                explicit_refresh=False,
+                refresh_scope=None,
+                preserve_pending_scopes=frozenset({"quota", "history"}),
+            )
+            service.generations["antigravity"] = generation
+            service.generations["antigravity_cli"] = generation
+            assert worker.refresh_scope == "history"
+            assert worker.explicit_refresh_requested is True
+            assert worker.explicit_quota_refresh_requested is False
+
+        assert history_read.wait(2)
+        _wait_for_worker_idle(worker)
+        assert calls == ["history"]
+        assert received == [
+            {
+                "explicit_refresh": True,
+                "explicit_quota_refresh": False,
+                "refresh_scope": "history",
+            }
+        ]
+    finally:
+        service.close()
+
+
+def test_antigravity_consent_reconfigure_preserves_quota_retry_and_poll_floors(
+    tmp_path, monkeypatch
+):
+    import neuralmeter.web as web
+
+    _install_synthetic_readers(monkeypatch, web, {})
+    service = web._SourceService(tmp_path)
+    worker = service.workers["antigravity"]
+    try:
+        with worker.condition:
+            service.update_settings(
+                {
+                    "antigravity_auto_enabled": True,
+                    "antigravity_enabled": True,
+                    "antigravity_cli_usage_enabled": False,
+                }
+            )
+            worker.enabled = True
+            assert service.request_refresh_many(("antigravity",))["antigravity"] == "queued"
+            now = service.monotonic()
+            worker.rate_limited_until = now + 300
+            worker.next_read_at = now + 600
+            service.set_consent("antigravity_cli", True)
+            assert worker.refresh_scope == "both"
+            assert worker.rate_limited_until == now + 300
+            assert worker.next_read_at == now + 600
+    finally:
+        service.close()
+
+
+@pytest.mark.parametrize(
+    ("revoked_source", "expected_scope", "expected_calls"),
+    [
+        ("antigravity_auto", "history", ["history"]),
+        ("antigravity_cli", "quota", ["quota"]),
+    ],
+)
+def test_antigravity_pending_both_refresh_filters_revoked_scope(
+    tmp_path, monkeypatch, revoked_source, expected_scope, expected_calls
+):
+    import neuralmeter.web as web
+
+    calls = []
+    read_finished = threading.Event()
+
+    def quota_reader(_cancel):
+        calls.append("quota")
+        read_finished.set()
+        return SimpleNamespace(
+            status="available",
+            buckets=(),
+            observed_at=datetime.now(UTC),
+            auth_status="authenticated",
+            usage_attempted=True,
+            retry_after=None,
+        )
+
+    def history_reader(_cancel):
+        calls.append("history")
+        read_finished.set()
+        return {"status": "no_local_data", "models": [], "periods": {}, "totals": {}}
+
+    _install_synthetic_readers(
+        monkeypatch,
+        web,
+        {"antigravity_cli_quota": quota_reader, "antigravity_cli": history_reader},
+    )
+    service = web._SourceService(tmp_path)
+    worker = service.workers["antigravity"]
+    try:
+        with worker.condition:
+            service.update_settings(
+                {
+                    "antigravity_auto_enabled": True,
+                    "antigravity_enabled": True,
+                    "antigravity_cli_usage_enabled": True,
+                }
+            )
+            worker.enabled = True
+            assert service.request_refresh_many(("antigravity", "antigravity_cli")) == {
+                "antigravity": "queued",
+                "antigravity_cli": "queued",
+            }
+            assert worker.refresh_scope == "both"
+            service.set_consent(revoked_source, False)
+            assert worker.refresh_scope == expected_scope
+            assert worker.refresh_request_pending is True
+            assert worker.explicit_quota_refresh_requested is (expected_scope == "quota")
+
+        assert read_finished.wait(2)
+        _wait_for_worker_idle(worker)
+        assert calls == expected_calls
+    finally:
+        service.close()
+
+
+def test_antigravity_identity_change_invalidates_queued_manual_request(tmp_path, monkeypatch):
+    import neuralmeter.web as web
+
+    calls = []
+
+    def quota_reader(_cancel):
+        calls.append("quota")
+        raise AssertionError("identity change invalidates old explicit quota request")
+
+    def ide_reader(_cancel):
+        calls.append("ide")
+        return SimpleNamespace(status="unknown")
+
+    _install_synthetic_readers(
+        monkeypatch,
+        web,
+        {"antigravity_cli_quota": quota_reader, "antigravity": ide_reader},
+    )
+    identity = ["a" * 64]
+    monkeypatch.setattr(
+        web._SourceService,
+        "_identity_readers",
+        staticmethod(lambda: {"antigravity": lambda: identity[0]}),
+    )
+    service = web._SourceService(tmp_path)
+    worker = service.workers["antigravity"]
+    try:
+        with worker.condition:
+            service.update_settings({"antigravity_auto_enabled": True, "antigravity_enabled": True})
+            worker.enabled = True
+            assert service._observe_identity("antigravity", identity[0], worker.generation) == 0
+            assert service.request_refresh_many(("antigravity",))["antigravity"] == "queued"
+            old_cancel = worker.cancel_event
+            identity[0] = "b" * 64
+            assert service._observe_identity("antigravity", identity[0], worker.generation) is None
+            assert old_cancel.is_set()
+            assert worker.refresh_request_pending is False
+            assert worker.explicit_refresh_requested is False
+            assert worker.explicit_quota_refresh_requested is False
+            assert worker.refresh_scope is None
+
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and not calls:
+            time.sleep(0.005)
+        assert calls and "quota" not in calls
+    finally:
+        service.close()
+
+
+def test_antigravity_worker_shutdown_clears_pending_request(tmp_path, monkeypatch):
+    import neuralmeter.web as web
+
+    _install_synthetic_readers(monkeypatch, web, {})
+    service = web._SourceService(tmp_path)
+    worker = service.workers["antigravity"]
+    try:
+        with worker.condition:
+            service.update_settings({"antigravity_auto_enabled": True, "antigravity_enabled": True})
+            worker.enabled = True
+            assert service.request_refresh_many(("antigravity",))["antigravity"] == "queued"
+            worker.close()
+            assert worker.refresh_requested is False
+            assert worker.refresh_request_pending is False
+            assert worker.explicit_refresh_requested is False
+            assert worker.explicit_quota_refresh_requested is False
+            assert worker.refresh_scope is None
+    finally:
+        service.close()

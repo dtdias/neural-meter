@@ -19,6 +19,7 @@
         <nav aria-label="Navegação principal">
           <a class="nav-link selected" href="#overview"><img src="/assets/icons/dashboard.svg" alt="">Visão geral</a>
           <a class="nav-link" href="#models"><img src="/assets/icons/usage.svg" alt="">Consumo por modelo</a>
+          <a class="nav-link" href="#source-guides">Guias oficiais</a>
           <a class="nav-link" href="#sources">Fontes locais</a>
         </nav>
         <div class="rail-note">LOCAL · PRIVADO<br>Sem conversa armazenada</div>
@@ -59,16 +60,48 @@
             <th scope="col">Cache gravação</th><th scope="col">Cobertura</th>
           </tr></thead><tbody id="model-rows"></tbody></table></div>
         </section>
+        <section id="source-guides" class="usage-panel" aria-labelledby="source-guides-title">
+          <div class="section-head"><div><p class="eyebrow">INSTALAÇÃO MANUAL</p><h2 id="source-guides-title">Guias oficiais das CLIs</h2></div></div>
+          <div class="source-grid guide-grid">
+            <article class="source-card guide-card">
+              <h3>Claude Code</h3>
+              <ol>
+                <li>Consulte instalação oficial para seu sistema.</li>
+                <li>Instale e autentique fora do NeuralMeter; não envie prompt de teste.</li>
+                <li>Volte, procure CLIs novamente e autorize quota explicitamente.</li>
+              </ol>
+              <p><a href="https://code.claude.com/docs/en/quickstart" target="_blank" rel="noopener noreferrer">Início rápido</a> · <a href="https://code.claude.com/docs/en/setup" target="_blank" rel="noopener noreferrer">Instalação</a> · <a href="https://code.claude.com/docs/en/authentication" target="_blank" rel="noopener noreferrer">Autenticação</a></p>
+            </article>
+            <article class="source-card guide-card">
+              <h3>Codex CLI</h3>
+              <ol>
+                <li>Consulte documentação oficial da CLI para seu sistema.</li>
+                <li>Instale e autentique manualmente fora do NeuralMeter.</li>
+                <li>Volte, procure CLIs novamente e autorize quota explicitamente.</li>
+              </ol>
+              <p><a href="https://developers.openai.com/codex/cli/" target="_blank" rel="noopener noreferrer">CLI</a> · <a href="https://developers.openai.com/codex/auth/" target="_blank" rel="noopener noreferrer">Autenticação</a></p>
+            </article>
+            <article class="source-card guide-card">
+              <h3>Antigravity</h3>
+              <ol>
+                <li>Instale e autentique manualmente fora do NeuralMeter.</li>
+                <li>Autorize Antigravity; quota CLI consulta somente após conectar/atualizar explicitamente.</li>
+                <li>A CLI pode gerir autenticação internamente; ausência de refresh/escrita não foi comprovada.</li>
+              </ol>
+              <p><a href="https://antigravity.google/docs/getting-started/" target="_blank" rel="noopener noreferrer">Instalação</a> · <a href="https://antigravity.google/docs/install/" target="_blank" rel="noopener noreferrer">Autenticação manual</a> · <a href="https://antigravity.google/docs/cli/commands/usage/" target="_blank" rel="noopener noreferrer">Quota CLI</a></p>
+              <p>Histórico local opcional exige consentimento separado e não representa quota.</p>
+            </article>
+          </div>
+        </section>
         <section id="sources" class="privacy-panel">
           <div><p class="eyebrow">VOCÊ NO CONTROLE</p><h2>Leitura local opcional</h2>
-            <p>Autorize quotas e históricos separadamente. Claude e Codex leem somente contadores e metadados allowlisted nos layouts locais conhecidos; não consultam auth, prompts, respostas ou ferramentas. Antigravity usa uma seleção de quota única; CLI quota permanece indisponível até contrato local seguro. Histórico Antigravity exige consentimento separado.</p>
-            <p>Antigravity: instale CLI manualmente, autentique fora NeuralMeter, autorize fonte e atualize uma vez. Descoberta não autoriza leitura; conexão não garante quota.</p>
-            <p><a href="https://antigravity.google/docs/getting-started/" rel="noopener noreferrer">Instalação CLI oficial</a> · <a href="https://antigravity.google/docs/install/" rel="noopener noreferrer">Autenticação manual</a> · <a href="https://antigravity.google/docs/cli/commands/usage/" rel="noopener noreferrer">Uso e quota CLI</a></p>
+            <p>Autorize quotas e históricos separadamente. Claude e Codex leem somente contadores e metadados allowlisted nos layouts locais conhecidos; não consultam auth, prompts, respostas ou ferramentas. Antigravity seleciona quota entre alternativas locais autorizadas; histórico exige consentimento separado.</p>
+            <p>Descoberta e guias não autorizam leitura. Conectar Antigravity ou atualizar manualmente pode executar <code>agy usage --json</code>; comando não roda no startup, descoberta ou polling automático. CLI pode atualizar auth/config internamente; comportamento não comprovado.</p>
           </div>
           <div id="consent-controls" class="consent-list"></div>
         </section>
         <div id="notice" role="status" aria-live="polite"></div>
-        <footer>NeuralMeter · Interface local em 127.0.0.1 · Ausência de dado significa desconhecido, nunca quota zero.</footer>
+        <footer>NeuralMeter · Interface local em 127.0.0.1 · Ausência significa desconhecido; 0% exige zero observado e recente.</footer>
       </main>
     </div>
   </body>

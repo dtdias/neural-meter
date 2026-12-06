@@ -28,6 +28,44 @@ def test_parse_codex_work_scopes_and_unknown_metrics():
     assert _parse_time(True) is None
 
 
+def test_codex_raw_rpc_json_preserves_exact_used_percent():
+    process = FakeProcess(
+        b'{"id":3,"result":{"rateLimitsByLimitId":{'
+        b'"codex":{"limitId":"codex","primary":{"usedPercent":1e-400},'
+        b'"secondary":{"usedPercent":-1e-400}},'
+        b'"over":{"limitId":"over","primary":{"usedPercent":100.00000000000000001},'
+        b'"secondary":{"usedPercent":0}}}}}\n'
+        b'{"id":1,"result":{}}\n'
+        b'{"id":2,"result":{"account":{"type":"chatgpt","accountId":"synthetic"}}}\n'
+        b'{"id":4,"result":{"account":{"type":"chatgpt","accountId":"synthetic"}}}\n'
+    )
+    snapshot = read_codex_quota(
+        launcher=lambda *_args, **_kwargs: process,
+        installation=("C:/node.exe", "C:/codex.js"),
+    )
+
+    assert snapshot.status == "available"
+    assert [window.percent for window in snapshot.windows] == [None, None, None, 0.0]
+    assert all(isinstance(window.percent, float | type(None)) for window in snapshot.windows)
+
+
+def test_parse_codex_reset_presence_distinguishes_absent_from_invalid():
+    rows = parse_rate_limits(
+        {
+            "codex": {
+                "primary": {"usedPercent": 0},
+                "secondary": {"usedPercent": 0, "resetsAt": None},
+            },
+            "other": {
+                "primary": {"usedPercent": 0, "resetsAt": "not-a-date"},
+            },
+        }
+    )
+
+    assert [row.reset_state for row in rows] == ["absent", "absent", "invalid"]
+    assert all(row.percent == 0 for row in rows)
+
+
 class FakeProcess:
     def __init__(self, output: bytes):
         self.stdin = TrackingPipe()

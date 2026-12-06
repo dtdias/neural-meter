@@ -1464,6 +1464,7 @@ def test_legacy_quota_consent_does_not_enable_history_reader(tmp_path, monkeypat
             status="not_authenticated", windows=(), observed_at=NOW, coverage_partial=False
         ),
         "antigravity_cli": lambda _cancel: {"status": "no_local_data", "models": [], "periods": {}},
+        "antigravity_cli_quota": lambda _cancel: SimpleNamespace(status="not_connected"),
         "antigravity": lambda _cancel: SimpleNamespace(
             status="not_connected", buckets=(), observed_at=NOW, identity=None
         ),
@@ -1544,6 +1545,7 @@ def test_service_http_and_hud_share_three_opted_in_history_snapshots(qapp, tmp_p
         "claude": forbidden_quota,
         "codex": forbidden_quota,
         "antigravity": forbidden_quota,
+        "antigravity_cli_quota": forbidden_quota,
         "claude_history": lambda cancel: read_claude_history(
             consent_granted=True, roots=(claude_root,), cancel_event=cancel, now=NOW, timezone=UTC
         ),

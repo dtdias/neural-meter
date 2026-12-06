@@ -18,6 +18,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 from playwright.sync_api import Page, sync_playwright
@@ -50,6 +51,65 @@ def _verify_source_manifest_file() -> str:
     if digest.casefold() != SOURCE_MANIFEST_SHA256.casefold():
         raise AssertionError("source snapshot manifest hash changed")
     return digest
+
+
+def _overflow_limit_px(measurement: str, css_zoom: float, dpr: float) -> int:
+    if measurement in {"document", "shell", "main"} and css_zoom == 1.5 and dpr == 1.5:
+        return 1
+    return 0
+
+
+def _assert_horizontal_overflow(
+    overflow_px: int,
+    *,
+    measurement: str,
+    css_zoom: float,
+    dpr: float,
+    diagnostics: dict | None = None,
+) -> int:
+    allowed_px = _overflow_limit_px(measurement, css_zoom, dpr)
+    if overflow_px > allowed_px:
+        raise AssertionError(
+            {
+                "measurement": measurement,
+                "overflow_px": overflow_px,
+                "allowed_px": allowed_px,
+                "css_zoom": css_zoom,
+                "dpr": dpr,
+                "diagnostics": diagnostics,
+            }
+        )
+    return allowed_px
+
+
+def _verify_horizontal_overflow_gate_contract() -> None:
+    cases = (
+        (0, 1, 1, "document", True),
+        (0, 1.5, 1.5, "document", True),
+        (0, 2, 2, "document", True),
+        (1, 1, 1, "document", False),
+        (1, 1.5, 1.5, "document", True),
+        (1, 1.5, 1.5, "shell", True),
+        (1, 1.5, 1.5, "main", True),
+        (1, 2, 2, "document", False),
+        (2, 1.5, 1.5, "document", False),
+        (2, 1.5, 1.5, "shell", False),
+        (2, 1.5, 1.5, "main", False),
+        (1, 1.5, 1.5, "aside", False),
+    )
+    for overflow_px, css_zoom, dpr, measurement, expected in cases:
+        try:
+            _assert_horizontal_overflow(
+                overflow_px,
+                measurement=measurement,
+                css_zoom=css_zoom,
+                dpr=dpr,
+            )
+        except AssertionError:
+            allowed = False
+        else:
+            allowed = True
+        assert allowed is expected, (overflow_px, css_zoom, dpr, measurement, expected)
 
 
 def _verify_source_snapshot() -> dict:
@@ -991,6 +1051,10 @@ def main(argv: list[str] | None = None) -> int:
         "owned_workers_joined": False,
         "identity_monitor_joined": False,
     }
+    _verify_horizontal_overflow_gate_contract()
+    report["assertions"].append(
+        "overflow gate: 0 allowed; 1 px only at document/shell/main CSS zoom/DPR 1.5; >1 rejected"
+    )
     manifest_path = output_dir / "preview-manifest.json"
     progress_path = output_dir / "e2e-progress.json"
     manifest_value = os.environ.get("NEURALMETER_SOURCE_SNAPSHOT_PATH")
@@ -1104,6 +1168,7 @@ def main(argv: list[str] | None = None) -> int:
     call_counts = {
         "claude": 0,
         "codex": 0,
+        "antigravity_cli_quota": 0,
         "antigravity_quota": 0,
         "antigravity_cli": 0,
         "claude_history": 0,
@@ -1115,6 +1180,7 @@ def main(argv: list[str] | None = None) -> int:
     dashboard_ref = [None]
     identities = {"claude": "a" * 64, "codex": "c" * 64}
     claude_mode = {"reset": "future"}
+    agy_quota_value = {"used_percent": 0, "reset_at": None}
     first_claude_rate_limit = {"pending": True}
     barriers = {
         source: {"next": False, "entered": threading.Event(), "release": threading.Event()}
@@ -1352,10 +1418,16 @@ def main(argv: list[str] | None = None) -> int:
                     "future": current + timedelta(hours=2),
                     "missing": None,
                     "expired": current - timedelta(minutes=1),
+                    "zero": None,
                 }[mode]
+                five_quota = (
+                    QuotaWindow(0, None, "absent")
+                    if mode == "zero"
+                    else QuotaWindow(81 if identity == "b" * 64 else 42, five_reset)
+                )
                 result = CliSnapshot(
                     "available",
-                    QuotaWindow(81 if identity == "b" * 64 else 42, five_reset),
+                    five_quota,
                     QuotaWindow(65, None),
                     current,
                     identity=identity,
@@ -1389,6 +1461,30 @@ def main(argv: list[str] | None = None) -> int:
             with fixture_lock:
                 call_counts["antigravity_quota"] += 1
             return None
+
+        def antigravity_cli_quota_reader(_cancel):
+            with fixture_lock:
+                call_counts["antigravity_cli_quota"] += 1
+                used_percent = agy_quota_value["used_percent"]
+                reset_at = agy_quota_value["reset_at"]
+            now = datetime.now(UTC)
+            return SimpleNamespace(
+                status="available",
+                buckets=(
+                    SimpleNamespace(
+                        bucket_id="synthetic-agy",
+                        model="gemini-2.5-pro",
+                        window="5h",
+                        used_percent=used_percent,
+                        reset_at=reset_at,
+                        reset_state="valid" if reset_at is not None else "absent",
+                    ),
+                ),
+                observed_at=now,
+                identity=None,
+                coverage_partial=False,
+                retry_after=None,
+            )
 
         def agy_reader(cancel_event):
             with fixture_lock:
@@ -1435,6 +1531,7 @@ def main(argv: list[str] | None = None) -> int:
                 "claude": claude_reader,
                 "codex": codex_reader,
                 "antigravity": antigravity_quota_reader,
+                "antigravity_cli_quota": antigravity_cli_quota_reader,
                 "antigravity_cli": agy_reader,
                 "claude_history": claude_history_reader,
                 "codex_history": codex_history_reader,
@@ -1557,7 +1654,7 @@ def main(argv: list[str] | None = None) -> int:
                 mark_phase("initial_dashboard_ready")
                 assert call_counts == dict.fromkeys(call_counts, 0)
                 assert probe_counts == {"claude": 0, "codex": 0}
-                assert "0%" not in page.locator("body").inner_text()
+                assert "0%" not in page.locator("#source-cards").inner_text()
                 initial_sources = page.evaluate(
                     """async () => (await (await fetch('/api/snapshot',
                       {credentials: 'same-origin'})).json()).sources"""
@@ -1568,6 +1665,31 @@ def main(argv: list[str] | None = None) -> int:
                     "codex_history",
                 }
                 _assert_source_cards(page)
+                guide = page.locator("#source-guides")
+                guide_urls = (
+                    "https://code.claude.com/docs/en/quickstart",
+                    "https://code.claude.com/docs/en/setup",
+                    "https://code.claude.com/docs/en/authentication",
+                    "https://developers.openai.com/codex/cli/",
+                    "https://developers.openai.com/codex/auth/",
+                    "https://antigravity.google/docs/getting-started/",
+                    "https://antigravity.google/docs/install/",
+                    "https://antigravity.google/docs/cli/commands/usage/",
+                )
+                for guide_url in guide_urls:
+                    link = guide.locator(f'a[href="{guide_url}"]')
+                    assert link.count() == 1
+                    assert link.get_attribute("target") == "_blank"
+                    assert set(link.get_attribute("rel").split()) == {
+                        "noopener",
+                        "noreferrer",
+                    }
+                assert "não envie prompt de teste" in guide.inner_text().lower()
+                assert "auth/config internamente" in page.locator("#sources").inner_text()
+                report["assertions"].append(
+                    "manual Claude/Codex/Antigravity guides expose fixed HTTPS official links "
+                    "without source I/O"
+                )
                 report["assertions"].append(
                     "opt-in off: no reader/probe; unknown never 0%; source IDs claude, codex, "
                     "antigravity map to 3 visible cards; CLI history remains separate"
@@ -1657,7 +1779,7 @@ def main(argv: list[str] | None = None) -> int:
                     is False
                 )
                 page.locator("article[aria-label='Claude Code'] .status").filter(
-                    has_text="Aguardando limite de consulta"
+                    has_text="Consulta limitada; aguardando nova tentativa"
                 ).wait_for(timeout=4000)
                 generation_after_consent = dashboard.service.workers["claude"].current_generation()
                 valid_optout_settings_bytes = settings_file.read_bytes()
@@ -1818,6 +1940,37 @@ def main(argv: list[str] | None = None) -> int:
                 page.get_by_role("button", name="Atualizar autorizadas").click()
                 _wait_until(lambda: call_counts["claude"] >= 4, "restore future synthetic reset")
 
+                claude_mode["reset"] = "zero"
+                advance_source_read_floor("claude")
+                page.get_by_role("button", name="Atualizar autorizadas").click()
+                _wait_until(lambda: call_counts["claude"] >= 5, "fresh explicit zero without reset")
+                zero_api = dashboard.service.get_snapshot()["sources"]["claude"]
+                assert zero_api["quotas"][0]["percent"] == 0
+                assert zero_api["quotas"][0]["reset_state"] == "absent"
+                zero_card = page.locator("article[aria-label='Claude Code']")
+                zero_card.locator(".quota-line strong").first.get_by_text(
+                    "0%", exact=True
+                ).wait_for(timeout=5000)
+                assert zero_card.locator(".quota-line strong").all_inner_texts() == ["0%", "—"]
+                assert "Renovação desconhecida" in zero_card.inner_text()
+                report["assertions"].append(
+                    "fresh explicit 0% without reset survives API and Dashboard; "
+                    "unknown reset remains explicit"
+                )
+                _screenshot(
+                    page,
+                    output_dir / "state-zero-without-reset.png",
+                    {
+                        "state": "Claude synthetic fresh explicit 0%; absent reset; "
+                        "second window unknown",
+                        "theme": "light",
+                        "viewport_css_px": [1440, 900],
+                        "device_scale_factor": 1,
+                        "css_zoom": 1,
+                    },
+                    screenshots,
+                )
+
                 # Codex uses only in-memory fake identities/account data.
                 page.get_by_label("Permitir consulta de quota oficial: Codex CLI").check()
                 _wait_until(lambda: call_counts["codex"] >= 1, "synthetic Codex read")
@@ -1844,8 +1997,8 @@ def main(argv: list[str] | None = None) -> int:
                 assert not agy_history_checkbox.is_checked()
                 agy_quota_checkbox.check()
                 _wait_until(
-                    lambda: call_counts["antigravity_quota"] == 1,
-                    "synthetic Antigravity quota read",
+                    lambda: call_counts["antigravity_cli_quota"] == 1,
+                    "synthetic Antigravity CLI quota read",
                 )
                 _wait_until(
                     lambda: (
@@ -1854,16 +2007,135 @@ def main(argv: list[str] | None = None) -> int:
                     ),
                     "Antigravity consent controls settle",
                 )
+
+                def agy_quota_published():
+                    buckets = dashboard.service.get_snapshot()["sources"]["antigravity"].get(
+                        "buckets", []
+                    )
+                    return bool(buckets) and buckets[0].get("used_percent") == 0
+
+                _wait_until(agy_quota_published, "synthetic Antigravity quota publication")
                 agy_snapshot = dashboard.service.get_snapshot()["sources"]
                 agy_settings = json.loads(settings_file.read_text(encoding="utf-8"))
                 assert agy_snapshot["antigravity"]["consent"] is True
                 assert agy_snapshot["antigravity_cli"]["consent"] is False
+                assert agy_snapshot["antigravity"]["buckets"][0]["used_percent"] == 0
                 assert agy_settings["antigravity_auto_enabled"] is True
                 assert agy_settings["antigravity_cli_usage_enabled"] is False
+                assert call_counts["antigravity_cli_quota"] == 1
+                assert call_counts["antigravity_quota"] == 0
                 assert call_counts["antigravity_cli"] == 0
                 assert not agy_history_checkbox.is_checked()
+                page.locator("article[aria-label='Antigravity']").get_by_text(
+                    "0%", exact=True
+                ).wait_for(timeout=5000)
                 report["assertions"].append(
-                    "Antigravity quota opt-in stays separate from local-history opt-in"
+                    "Antigravity CLI quota runs once after explicit opt-in and renders; "
+                    "IDE reader and local-history reader remain unused"
+                )
+
+                with fixture_lock:
+                    agy_quota_value["used_percent"] = 0.001
+                    agy_quota_value["reset_at"] = datetime.now(UTC) + timedelta(days=1)
+                advance_source_read_floor("antigravity")
+                csrf = page.evaluate(
+                    "async () => (await (await fetch('/api/bootstrap')).json()).csrf"
+                )
+                with page.expect_response(
+                    lambda response: (
+                        response.url.endswith("/api/refresh") and response.request.method == "POST"
+                    ),
+                    timeout=5000,
+                ) as agy_precision_refresh:
+                    refresh_result = page.evaluate(
+                        """async csrf => {
+                          const response = await fetch('/api/refresh', {
+                            method: 'POST',
+                            headers: {
+                              'Content-Type': 'application/json',
+                              'X-NeuralMeter-CSRF': csrf
+                            },
+                            body: JSON.stringify({source: 'antigravity'})
+                          });
+                          return {status: response.status, body: await response.json()};
+                        }""",
+                        csrf,
+                    )
+                assert agy_precision_refresh.value.status == 200
+                assert refresh_result["status"] == 200
+                assert refresh_result["body"]["accepted"] is True
+                _wait_until(
+                    lambda: call_counts["antigravity_cli_quota"] == 2,
+                    "synthetic Antigravity near-zero quota refresh",
+                )
+                _wait_until(
+                    lambda: (
+                        dashboard.service.get_snapshot()["sources"]["antigravity"]
+                        .get("buckets", [])[0]
+                        .get("used_percent")
+                        == 0.001
+                    ),
+                    "fresh Antigravity near-zero quota publication",
+                )
+                page.reload(wait_until="domcontentloaded")
+                page.locator('#source-cards[aria-busy="false"]').wait_for(timeout=6000)
+                _fixture_overlay(page)
+                page.locator("article[aria-label='Antigravity'] .quota-line strong").filter(
+                    has_text="0.001%"
+                ).wait_for(timeout=5000)
+                report["assertions"].append(
+                    "positive 0.001% survives service/API and Dashboard with future reset"
+                )
+                with fixture_lock:
+                    agy_quota_value["used_percent"] = 0
+                    agy_quota_value["reset_at"] = None
+                advance_source_read_floor("antigravity")
+                with page.expect_response(
+                    lambda response: (
+                        response.url.endswith("/api/refresh") and response.request.method == "POST"
+                    ),
+                    timeout=5000,
+                ) as agy_zero_restore_refresh:
+                    refresh_result = page.evaluate(
+                        """async csrf => {
+                          const response = await fetch('/api/refresh', {
+                            method: 'POST',
+                            headers: {
+                              'Content-Type': 'application/json',
+                              'X-NeuralMeter-CSRF': csrf
+                            },
+                            body: JSON.stringify({source: 'antigravity'})
+                          });
+                          return {status: response.status, body: await response.json()};
+                        }""",
+                        csrf,
+                    )
+                assert agy_zero_restore_refresh.value.status == 200
+                assert refresh_result["body"]["accepted"] is True
+                _wait_until(
+                    lambda: call_counts["antigravity_cli_quota"] == 3,
+                    "synthetic Antigravity zero fixture restoration",
+                )
+                _wait_until(
+                    lambda: (
+                        dashboard.service.get_snapshot()["sources"]["antigravity"]
+                        .get("buckets", [])[0]
+                        .get("used_percent")
+                        == 0
+                    ),
+                    "fresh Antigravity zero fixture restoration",
+                )
+                page.reload(wait_until="domcontentloaded")
+                page.locator('#source-cards[aria-busy="false"]').wait_for(timeout=6000)
+                _fixture_overlay(page)
+                assert (
+                    page.locator(
+                        "article[aria-label='Antigravity'] .quota-line strong"
+                    ).inner_text()
+                    == "0%"
+                )
+                report["assertions"].append(
+                    "Antigravity zero fixture restored before history-only scenarios"
                 )
 
                 # AGY parser reads canonical temporary fixture only after its own checkbox opt-in.
@@ -1895,7 +2167,7 @@ def main(argv: list[str] | None = None) -> int:
                 assert agy_settings["antigravity_auto_enabled"] is True
                 assert agy_settings["antigravity_cli_usage_enabled"] is True
                 report["assertions"].append(
-                    "Antigravity local-history opt-in explicitly enables history only"
+                    "Antigravity local-history opt-in adds history without changing quota consent"
                 )
                 page.get_by_role("cell", name="gemini-2.5-flash").wait_for(timeout=6000)
                 model_rows = _rows(page)
@@ -1916,7 +2188,9 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 assert not any(value in api_snapshot for value in private_values)
                 agy_card = page.locator("article[aria-label='Antigravity']")
-                assert agy_card.locator(".quota-line").count() == 0
+                assert agy_card.locator(".quota-line").count() == 1
+                assert agy_card.locator(".quota-line strong").inner_text() == "0%"
+                assert agy_card.locator(".quota-reset").inner_text() == "Renovação desconhecida"
                 assert "Quota Antigravity · janela informada pelo serviço" in agy_card.inner_text()
                 assert all(
                     label not in agy_card.inner_text()
@@ -2061,6 +2335,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
 
                 # Identity change clears cache before delayed A callback can publish.
+                claude_mode["reset"] = "future"
                 claude_barrier = barriers["claude"]
                 with fixture_lock:
                     claude_barrier["next"] = True
@@ -2093,8 +2368,8 @@ def main(argv: list[str] | None = None) -> int:
                     ).inner_text()
                     == "—"
                 )
-                claude_barrier["release"].set()
                 advance_source_read_floor("claude")
+                claude_barrier["release"].set()
                 _wait_until(
                     lambda: any(
                         q.get("percent") == 81
@@ -2232,21 +2507,75 @@ def main(argv: list[str] | None = None) -> int:
                                 == 1
                             )
                             dimensions = matrix_page.evaluate(
-                                """() => ({width: innerWidth, height: innerHeight,
-                                  dpr: devicePixelRatio,
-                                  cssZoom: getComputedStyle(document.documentElement).zoom,
-                                  visualViewportScale: visualViewport.scale,
-                                  documentWidth: document.documentElement.scrollWidth,
-                                  documentClientWidth: document.documentElement.clientWidth,
-                                  tableWidth: document.querySelector('.table-wrap').scrollWidth,
-                                  tableClientWidth:
-                                    document.querySelector('.table-wrap').clientWidth})"""
+                                """() => {
+                                  const shell = document.querySelector('.shell');
+                                  const aside = document.querySelector('.rail');
+                                  const main = document.querySelector('main');
+                                  const table = document.querySelector('.table-wrap');
+                                  return {
+                                    width: innerWidth,
+                                    height: innerHeight,
+                                    dpr: devicePixelRatio,
+                                    cssZoom: getComputedStyle(document.documentElement).zoom,
+                                    visualViewportScale: visualViewport.scale,
+                                    documentWidth: document.documentElement.scrollWidth,
+                                    documentClientWidth: document.documentElement.clientWidth,
+                                    shellWidth: shell.scrollWidth,
+                                    shellClientWidth: shell.clientWidth,
+                                    asideWidth: aside.scrollWidth,
+                                    asideClientWidth: aside.clientWidth,
+                                    mainWidth: main.scrollWidth,
+                                    mainClientWidth: main.clientWidth,
+                                    tableWidth: table.scrollWidth,
+                                    tableClientWidth: table.clientWidth
+                                  };
+                                }"""
                             )
                             assert dimensions["dpr"] == zoom
                             assert float(dimensions["cssZoom"]) == zoom
-                            assert (
-                                dimensions["documentWidth"] <= dimensions["documentClientWidth"]
-                            ), dimensions
+                            # One-pixel document/shell/main rounding only at measured zoom/DPR 1.5.
+                            overflow_px = {
+                                "document": max(
+                                    0,
+                                    dimensions["documentWidth"] - dimensions["documentClientWidth"],
+                                ),
+                                "shell": max(
+                                    0, dimensions["shellWidth"] - dimensions["shellClientWidth"]
+                                ),
+                                "aside": max(
+                                    0, dimensions["asideWidth"] - dimensions["asideClientWidth"]
+                                ),
+                                "main": max(
+                                    0, dimensions["mainWidth"] - dimensions["mainClientWidth"]
+                                ),
+                                "table": max(
+                                    0, dimensions["tableWidth"] - dimensions["tableClientWidth"]
+                                ),
+                            }
+                            allowed_overflow_px = {
+                                measurement: _assert_horizontal_overflow(
+                                    overflow_px[measurement],
+                                    measurement=measurement,
+                                    css_zoom=zoom,
+                                    dpr=dimensions["dpr"],
+                                    diagnostics=dimensions,
+                                )
+                                for measurement in ("document", "shell", "aside", "main")
+                            }
+                            report.setdefault("horizontal_overflow_by_scenario", []).append(
+                                {
+                                    "theme": theme,
+                                    "target_raster_px": [target_width, target_height],
+                                    "viewport_css_px": [dimensions["width"], dimensions["height"]],
+                                    "css_zoom": zoom,
+                                    "dpr": dimensions["dpr"],
+                                    "overflow_px": overflow_px,
+                                    "allowed_px": {
+                                        **allowed_overflow_px,
+                                        "table": "scrollable by design",
+                                    },
+                                }
+                            )
                             rail_position = matrix_page.locator(".rail").evaluate(
                                 "element => getComputedStyle(element).position"
                             )

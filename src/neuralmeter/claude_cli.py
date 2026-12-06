@@ -17,7 +17,10 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
+
+from neuralmeter.quota_numbers import bounded_percent, finite_number_to_float, parse_json_decimal
 
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 MAX_CREDENTIAL_BYTES = 64 * 1024
@@ -104,6 +107,7 @@ def _run_cli_metadata(executable: str, arguments: list[str], timeout: float) -> 
 class QuotaWindow:
     percent: float | None
     reset_at: datetime | None
+    reset_state: str = "unknown"
 
 
 @dataclass(frozen=True)
@@ -196,14 +200,14 @@ def credential_identity(path: Path | None = None) -> str | None:
 
 
 def _timestamp(value: object) -> datetime | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal, str)):
         return None
     try:
         if isinstance(value, str):
             dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
             return dt.astimezone(UTC) if dt.tzinfo else None
-        numeric = float(value)
-        if numeric != numeric or abs(numeric) == float("inf"):
+        numeric = finite_number_to_float(value)
+        if numeric is None:
             return None
         if numeric > 1e12:
             numeric /= 1000
@@ -215,10 +219,17 @@ def _timestamp(value: object) -> datetime | None:
 def _window(raw: object) -> QuotaWindow:
     if not isinstance(raw, dict):
         return QuotaWindow(None, None)
-    pct = raw.get("utilization")
-    if isinstance(pct, bool) or not isinstance(pct, (int, float)) or not 0 <= pct <= 100:
-        pct = None
-    return QuotaWindow(float(pct) if pct is not None else None, _timestamp(raw.get("resets_at")))
+    pct = bounded_percent(raw.get("utilization"))
+    reset_raw = raw.get("resets_at")
+    reset_at = _timestamp(reset_raw)
+    reset_state = (
+        "absent"
+        if "resets_at" not in raw or reset_raw is None
+        else "valid"
+        if reset_at is not None
+        else "invalid"
+    )
+    return QuotaWindow(pct, reset_at, reset_state)
 
 
 def parse_usage(payload: object) -> tuple[QuotaWindow, QuotaWindow]:
@@ -297,7 +308,7 @@ def read_usage(*, timeout: float = 5.0, opener=None, path: Path | None = None) -
             response.close()
         if len(body) > MAX_RESPONSE_BYTES:
             return CliSnapshot("request_failed", auth_status=auth)
-        five, seven = parse_usage(json.loads(body))
+        five, seven = parse_usage(json.loads(body, parse_float=parse_json_decimal))
         if credential_identity(credential) != identity:
             return CliSnapshot("identity_changed", auth_status=auth)
         return CliSnapshot(
