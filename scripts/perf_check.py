@@ -8,6 +8,7 @@ import json
 import math
 import os
 import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,13 @@ from urllib.parse import urlsplit
 USS_LIMIT_MB = 50.0
 CPU_LIMIT_PCT = 1.0
 LATENCY_P95_LIMIT_MS = 100.0
+
+
+class OwnedTreeUnknownError(RuntimeError):
+    def __init__(self, pid: int, operation: str) -> None:
+        self.pid = pid
+        self.operation = operation
+        super().__init__(f"owned process tree unknown: pid {pid} {operation} failed")
 
 
 def percentile(values: list[float], p: float) -> float:
@@ -105,17 +113,60 @@ def measure_loopback_snapshot_latency(dashboard_url: str, samples: int = 30) -> 
     return timings
 
 
-def _record_owned_tree(root_pid: int, records: dict, psutil_module) -> None:
+def _record_owned_tree(launcher, records: dict, psutil_module) -> None:
+    root_pid = launcher.pid
+    if launcher.poll() is not None:
+        if records:
+            return
+        raise OwnedTreeUnknownError(
+            root_pid,
+            f"launcher exited before tree enumeration (exit={launcher.returncode})",
+        )
     try:
         root = psutil_module.Process(root_pid)
-        processes = [root, *root.children(recursive=True)]
-    except (psutil_module.NoSuchProcess, psutil_module.AccessDenied):
+        root_created_at = root.create_time()
+    except psutil_module.NoSuchProcess as exc:
+        raise OwnedTreeUnknownError(
+            root_pid, "launcher disappeared before tree enumeration"
+        ) from exc
+    except Exception as exc:
+        raise OwnedTreeUnknownError(root_pid, "launcher identity lookup") from exc
+
+    pinned_root = records.get(root_pid)
+    if pinned_root is not None and pinned_root[0] != root_created_at:
         return
+    records.setdefault(root_pid, (root_created_at, root))
+
+    try:
+        children = root.children(recursive=True)
+    except psutil_module.NoSuchProcess as exc:
+        raise OwnedTreeUnknownError(
+            root_pid, "launcher disappeared during child enumeration"
+        ) from exc
+    except Exception as exc:
+        raise OwnedTreeUnknownError(root_pid, "child enumeration") from exc
+
+    try:
+        current_root_created_at = root.create_time()
+        root_is_running = root.is_running()
+        if current_root_created_at != root_created_at:
+            return
+    except psutil_module.NoSuchProcess:
+        root_is_running = False
+    except Exception as exc:
+        raise OwnedTreeUnknownError(root_pid, "launcher status lookup") from exc
+
+    processes = children if not root_is_running else [root, *children]
     for process in processes:
         try:
-            records[process.pid] = (process.create_time(), process)
-        except (psutil_module.NoSuchProcess, psutil_module.AccessDenied):
+            created_at = process.create_time()
+            if process.pid == root_pid and created_at != root_created_at:
+                continue
+            records.setdefault(process.pid, (created_at, process))
+        except psutil_module.NoSuchProcess:
             continue
+        except Exception as exc:
+            raise OwnedTreeUnknownError(process.pid, "owned process identity lookup") from exc
 
 
 def _active_owned(records: dict, psutil_module) -> list:
@@ -123,10 +174,15 @@ def _active_owned(records: dict, psutil_module) -> list:
     for pid, (created_at, _old_process) in tuple(records.items()):
         try:
             process = psutil_module.Process(pid)
-            if process.is_running() and process.create_time() == created_at:
-                active.append(process)
-        except (psutil_module.NoSuchProcess, psutil_module.AccessDenied):
+            if not process.is_running():
+                continue
+            current_created_at = process.create_time()
+        except psutil_module.NoSuchProcess:
             continue
+        except Exception as exc:
+            raise OwnedTreeUnknownError(pid, "owned process status lookup") from exc
+        if current_created_at == created_at:
+            active.append(process)
     return active
 
 
@@ -142,7 +198,15 @@ def _wait_for_ready_pid(
 ) -> int:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        _record_owned_tree(launcher.pid, records, psutil_module)
+        try:
+            _record_owned_tree(launcher, records, psutil_module)
+        except OwnedTreeUnknownError as exc:
+            if launcher.poll() is not None:
+                raise OwnedTreeUnknownError(
+                    launcher.pid,
+                    f"{exc.operation}; exit={launcher.returncode}; stderr={stderr_path}",
+                ) from exc
+            raise
         if ready_file.is_file():
             try:
                 message = json.loads(ready_file.read_text(encoding="utf-8"))
@@ -177,26 +241,44 @@ def _owned_tree_metrics(records: dict, psutil_module, cores: int) -> tuple[float
 
 
 def _terminate_owned_tree(launcher, records: dict, psutil_module) -> None:
-    _record_owned_tree(launcher.pid, records, psutil_module)
+    _record_owned_tree(launcher, records, psutil_module)
     active = _active_owned(records, psutil_module)
     # Terminate recorded descendants first; never enumerate or kill unrelated processes.
     active.sort(key=lambda process: process.pid == launcher.pid)
     for process in active:
         try:
             process.terminate()
-        except (psutil_module.NoSuchProcess, psutil_module.AccessDenied):
+        except psutil_module.NoSuchProcess:
             continue
-    _, alive = psutil_module.wait_procs(active, timeout=5)
+        except Exception as exc:
+            raise OwnedTreeUnknownError(process.pid, "owned process termination") from exc
+    try:
+        _, alive = psutil_module.wait_procs(active, timeout=5)
+    except Exception as exc:
+        pid = active[0].pid if active else launcher.pid
+        raise OwnedTreeUnknownError(pid, "owned process wait") from exc
     for process in alive:
         try:
             process.kill()
-        except (psutil_module.NoSuchProcess, psutil_module.AccessDenied):
+        except psutil_module.NoSuchProcess:
             continue
+        except Exception as exc:
+            raise OwnedTreeUnknownError(process.pid, "owned process kill") from exc
     try:
         launcher.wait(timeout=5)
     except subprocess.TimeoutExpired:
-        # Only launcher PID created by this profiler.
-        launcher.kill()
+        root = next(
+            (
+                process
+                for process in _active_owned(records, psutil_module)
+                if process.pid == launcher.pid
+            ),
+            None,
+        )
+        if root is None:
+            raise
+        root.kill()
+        launcher.wait(timeout=5)
         launcher.wait(timeout=5)
 
 
@@ -219,8 +301,10 @@ def measure_idle_resources(
     artifacts.mkdir(parents=True, exist_ok=True)
     run_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%S.%fZ")
     stderr_path = artifacts / f"app-stderr-{run_id}.log"
-    with tempfile.TemporaryDirectory(prefix="neuralmeter-perf-") as tmp:
-        data_dir = Path(tmp)
+    data_dir = Path(tempfile.mkdtemp(prefix="neuralmeter-perf-"))
+    launcher = None
+    tree_stopped = False
+    try:
         ready_file = data_dir / ".neuralmeter-perf-ready.json"
         nonce = secrets.token_hex(24)
         env = {
@@ -256,7 +340,7 @@ def measure_idle_resources(
                 dashboard_url = ready.get("dashboard_url")
                 if http_samples and not isinstance(dashboard_url, str):
                     raise RuntimeError("combined runtime did not publish Dashboard URL")
-                _record_owned_tree(launcher.pid, records, psutil)
+                _record_owned_tree(launcher, records, psutil)
                 if ready_pid not in records:
                     raise RuntimeError("Qt-ready PID not in profiler-owned process tree")
                 time.sleep(warmup)
@@ -265,7 +349,7 @@ def measure_idle_resources(
                         f"GUI launcher exited during warmup (exit={launcher.returncode}); "
                         f"stderr={stderr_path}"
                     )
-                _record_owned_tree(launcher.pid, records, psutil)
+                _record_owned_tree(launcher, records, psutil)
                 active = _active_owned(records, psutil)
                 for process in active:
                     process.cpu_percent(None)
@@ -278,7 +362,7 @@ def measure_idle_resources(
                             f"GUI launcher exited during CPU sampling "
                             f"(exit={launcher.returncode}); stderr={stderr_path}"
                         )
-                    _record_owned_tree(launcher.pid, records, psutil)
+                    _record_owned_tree(launcher, records, psutil)
                     active = _active_owned(records, psutil)
                     cpu_samples_pct.append(
                         sum(process.cpu_percent(None) for process in active) / cores
@@ -293,30 +377,45 @@ def measure_idle_resources(
                 count = len(_active_owned(records, psutil))
             finally:
                 _terminate_owned_tree(launcher, records, psutil)
-    result = {
-        "uss_mb": round(uss_mb, 1),
-        "rss_mb": round(rss_mb, 1),
-        "cpu_pct_avg": round(sum(cpu_samples_pct) / len(cpu_samples_pct), 3),
-        "measured_process_count": count,
-        "readiness": "single LocalSourceService + live Dashboard + visible HudWindow event loop",
-        "fake_cli_delivery_p50_ms": round(percentile(latency, 50), 2),
-        "fake_cli_delivery_p95_ms": round(percentile(latency, 95), 2),
-        "latency_evidence": "synthetic collector signal; real provider and network excluded",
-        "app_stderr_path": str(stderr_path),
-    }
-    if http_timings:
-        result.update(
-            {
-                "http_requests": len(http_timings),
-                "http_snapshot_p50_ms": round(percentile(http_timings, 50), 2),
-                "http_snapshot_p95_ms": round(percentile(http_timings, 95), 2),
-                "http_latency_evidence": (
-                    "actual loopback GET /api/snapshot against combined runtime; "
-                    "browser rendering and provider calls excluded"
-                ),
-            }
-        )
-    return result
+            remaining = _active_owned(records, psutil)
+            if launcher.poll() is None or remaining:
+                raise RuntimeError(
+                    f"profiler-owned process tree did not stop; scratch preserved at {data_dir}"
+                )
+            tree_stopped = True
+        result = {
+            "uss_mb": round(uss_mb, 1),
+            "rss_mb": round(rss_mb, 1),
+            "cpu_pct_avg": round(sum(cpu_samples_pct) / len(cpu_samples_pct), 3),
+            "measured_process_count": count,
+            "readiness": (
+                "single LocalSourceService + live Dashboard + visible HudWindow event loop"
+            ),
+            "fake_cli_delivery_p50_ms": round(percentile(latency, 50), 2),
+            "fake_cli_delivery_p95_ms": round(percentile(latency, 95), 2),
+            "latency_evidence": "synthetic collector signal; real provider and network excluded",
+            "app_stderr_path": str(stderr_path),
+        }
+        if http_timings:
+            result.update(
+                {
+                    "http_requests": len(http_timings),
+                    "http_snapshot_p50_ms": round(percentile(http_timings, 50), 2),
+                    "http_snapshot_p95_ms": round(percentile(http_timings, 95), 2),
+                    "http_latency_evidence": (
+                        "actual loopback GET /api/snapshot against combined runtime; "
+                        "browser rendering and provider calls excluded"
+                    ),
+                }
+            )
+        return result
+    except OwnedTreeUnknownError as exc:
+        raise OwnedTreeUnknownError(
+            exc.pid, f"{exc.operation}; scratch preserved at {data_dir}"
+        ) from exc
+    finally:
+        if launcher is None or tree_stopped:
+            shutil.rmtree(data_dir)
 
 
 def evaluate(result: dict) -> list[str]:

@@ -63,7 +63,7 @@ def test_process_handshake_measures_qt_ready_descendant_not_only_launcher(tmp_pa
             )
             assert ready_pid != launcher.pid
             assert ready_pid in {p.pid for p in perf_check._active_owned(records, psutil)}
-            perf_check._record_owned_tree(launcher.pid, records, psutil)
+            perf_check._record_owned_tree(launcher, records, psutil)
             uss_mb, _rss_mb = perf_check._owned_tree_metrics(
                 records, psutil, psutil.cpu_count() or 1
             )

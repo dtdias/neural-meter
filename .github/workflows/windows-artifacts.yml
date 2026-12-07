@@ -1,0 +1,157 @@
+name: Windows validation artifacts
+
+on:
+  pull_request:
+    branches:
+      - dev
+  push:
+    branches:
+      - dev
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-artifacts-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      QT_QPA_PLATFORM: offscreen
+      QT_QPA_FONTDIR: 'C:\Windows\Fonts'
+      UV_NO_PROGRESS: '1'
+    steps:
+      - name: Checkout without credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned uv and Python
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.11.32'
+          python-version: '3.13'
+          enable-cache: false
+
+      - name: Sync locked dependencies
+        run: uv sync --locked
+
+      - name: Validate version and expose safe artifact suffix
+        id: version
+        shell: pwsh
+        run: |
+          $version = uv run python -c "import tomllib; from neuralmeter import __version__; project = tomllib.load(open('pyproject.toml', 'rb'))['project']['version']; assert project == __version__; print(project)"
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') { throw 'Version mismatch or unsafe version string.' }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Verify Inno Setup 6 is preinstalled
+        shell: pwsh
+        run: |
+          $candidates = @()
+          $pf86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
+          if ($pf86) { $candidates += Join-Path $pf86 'Inno Setup 6\ISCC.exe' }
+          if ($env:LOCALAPPDATA) { $candidates += Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe' }
+          $fromPath = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          if ($fromPath) { $candidates += $fromPath.Source }
+          $iscc = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if (-not $iscc) { throw 'ISCC missing; build fails closed. Do not install compiler in workflow.' }
+          $env:NM_ISCC_PROBE_PATH = $iscc
+          $probe = @'
+          import os
+          import re
+          import subprocess
+
+          compiler = os.environ.get("NM_ISCC_PROBE_PATH")
+          if not compiler or not os.path.isfile(compiler):
+              print("ISCC missing; build fails closed. Do not install compiler in workflow.")
+              raise SystemExit(2)
+
+          try:
+              result = subprocess.run(
+                  [compiler, "/?"],
+                  capture_output=True,
+                  text=True,
+                  encoding="utf-8",
+                  errors="replace",
+                  timeout=15,
+                  check=False,
+              )
+          except (OSError, subprocess.TimeoutExpired) as exc:
+              print(f"ISCC help query failed: {type(exc).__name__}: {exc}")
+              raise SystemExit(2)
+
+          if result.returncode not in (0, 1):
+              print(f"ISCC help query returned unexpected exit {result.returncode}.")
+              raise SystemExit(3)
+
+          help_text = f"{result.stdout}\n{result.stderr}"
+          banner = re.search(
+              r"(?im)^\s*Inno Setup 6(?:\.\d+)*(?:\s|$)",
+              help_text,
+          )
+          if banner is None:
+              print(f"ISCC major version 6 not verified (help exit {result.returncode}).")
+              raise SystemExit(4)
+
+          print(f"Inno Setup 6 verified (help exit {result.returncode}).")
+          raise SystemExit(0)
+          '@
+          $probe | uv run python -
+          $probeExit = $LASTEXITCODE
+          if ($probeExit -ne 0) { exit $probeExit }
+          "ISCC_PATH=$iscc" >> $env:GITHUB_ENV
+          "Inno Setup major 6: $iscc" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Lint
+        run: uv run ruff check .
+
+      - name: Check formatting
+        run: uv run ruff format --check .
+
+      - name: Run non-performance suite
+        run: uv run pytest
+
+      - name: Run performance-marked tests separately
+        run: uv run pytest -m perf -o addopts=""
+
+      - name: Build EXE and run six frozen probes
+        run: uv run python scripts/build_exe.py --smoke
+
+      - name: Run isolated frozen runtime smoke
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path 'dist\NeuralMeter.exe').Path
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash.ToLowerInvariant()
+          uv run python scripts/release_smoke.py --exe $exe --expected-sha256 $hash --qpa offscreen --evidence-dir "$env:RUNNER_TEMP\neuralmeter-release-smoke"
+
+      - name: Build per-user Setup without rebuilding EXE
+        run: uv run python scripts/build_installer.py --skip-exe
+
+      - name: Write exact artifact SHA-256 manifest
+        shell: pwsh
+        env:
+          NM_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if ($env:NM_VERSION -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') { throw 'Unsafe version string.' }
+          $files = @('dist\NeuralMeter.exe', "dist\NeuralMeter-Setup-$env:NM_VERSION.exe")
+          $lines = @()
+          foreach ($file in $files) {
+            if (-not (Test-Path -LiteralPath $file)) { throw "Missing artifact: $file" }
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant()
+            $lines += "$hash  $([IO.Path]::GetFileName($file))"
+          }
+          [IO.File]::WriteAllLines((Join-Path $PWD 'dist\SHA256SUMS.txt'), $lines, [Text.UTF8Encoding]::new($false))
+
+      - name: Upload CI artifact only
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: NeuralMeter-Windows-${{ steps.version.outputs.version }}
+          path: |
+            dist/NeuralMeter.exe
+            dist/NeuralMeter-Setup-${{ steps.version.outputs.version }}.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
