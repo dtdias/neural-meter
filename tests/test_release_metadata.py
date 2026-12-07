@@ -1,0 +1,272 @@
+from __future__ import annotations
+
+import re
+import subprocess
+import textwrap
+import tomllib
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+WORKFLOW = ROOT / ".github" / "workflows" / "windows-artifacts.yml"
+ISCC_PROBE_ENV = "NM_ISCC_PROBE_PATH"
+
+
+def _workflow_and_iscc_probe() -> tuple[str, str]:
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    match = re.search(
+        r"(?ms)^ {10}\$probe = @'\n(?P<body>.*?)\n {10}'@",
+        workflow,
+    )
+    assert match is not None, "workflow must run inline Python ISCC probe"
+    return workflow, textwrap.dedent(match.group("body"))
+
+
+def _run_iscc_probe(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    *,
+    result: SimpleNamespace | None,
+    compiler_exists: bool = True,
+    compiler_env_present: bool = True,
+    run_error: Exception | None = None,
+) -> tuple[int, list[tuple[list[str], dict]], str, str]:
+    _workflow, body = _workflow_and_iscc_probe()
+    compiler = tmp_path / "ISCC.exe"
+    if compiler_exists:
+        compiler.write_bytes(b"non-executable test fixture")
+    if compiler_env_present:
+        monkeypatch.setenv(ISCC_PROBE_ENV, str(compiler))
+    else:
+        monkeypatch.delenv(ISCC_PROBE_ENV, raising=False)
+    calls: list[tuple[list[str], dict]] = []
+
+    def fake_run(argv: list[str], **kwargs) -> SimpleNamespace:
+        calls.append((argv, kwargs))
+        if run_error is not None:
+            raise run_error
+        assert result is not None
+        return result
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    try:
+        exec(compile(body, str(WORKFLOW), "exec"), {"__name__": "__main__"})
+    except SystemExit as exc:
+        exit_code = exc.code if isinstance(exc.code, int) else 1
+    else:
+        exit_code = 0
+    captured = capsys.readouterr()
+    return exit_code, calls, captured.out, captured.err
+
+
+def test_release_metadata_versions_match_source_and_lock() -> None:
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    source_version = (ROOT / "src" / "neuralmeter" / "__init__.py").read_text(encoding="utf-8")
+    lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
+    editable = next(
+        package
+        for package in lock["package"]
+        if package["name"] == "neuralmeter" and package.get("source") == {"editable": "."}
+    )
+    version = project["project"]["version"]
+
+    assert version == "0.3.0"
+    assert f'__version__ = "{version}"' in source_version
+    assert editable["version"] == version
+
+
+def test_release_notes_mark_candidate_and_unpublished_artifacts() -> None:
+    notes = (ROOT / "RELEASE_NOTES_0.3.0.md").read_text(encoding="utf-8")
+
+    assert "NeuralMeter 0.3.0" in notes
+    assert "Ainda não foi publicada" in notes
+    assert "Não são Release assets" in notes
+    assert "Nenhuma tag ou publicação automática" in notes
+    assert "Extensão de navegador e coleta de conversas/browser não fazem parte" in notes
+    assert "O app não solicita login nem inicia refresh OAuth" in notes
+    assert (
+        "agy usage`, após ação explícita, pode renovar OAuth ou escrever configuração internamente"
+        in notes
+    )
+    assert "Dois crashes Qt `0xC0000374` foram observados sem causa isolada" in notes
+    assert "Trinta ciclos no mesmo processo e trinta isolados são amostra limitada" in notes
+    assert "Inicialização com settings reais não foi validada nesta etapa" in notes
+    assert "Setup foi compilado, mas não instalado, e não possui assinatura digital" in notes
+
+
+def test_windows_workflow_has_only_read_only_dev_ci_artifacts() -> None:
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+
+    assert re.search(
+        r"(?ms)^on:\n  pull_request:\n    branches:\n      - dev\n  push:\n"
+        r"    branches:\n      - dev\n$",
+        workflow,
+    )
+    assert re.search(r"(?m)^permissions:\n  contents: read$", workflow)
+    assert "runs-on: windows-2025" in workflow
+    assert "pull_request_target" not in workflow
+    assert not re.search(r"(?mi)^\s*(workflow_dispatch|release|tags|tag):", workflow)
+    assert not re.search(
+        r"(?i)secrets\.|contents:\s*write|upload-release-asset|gh release", workflow
+    )
+    assert not re.search(r"(?i)winget|choco|scoop|Invoke-WebRequest", workflow)
+
+    actions = re.findall(r"(?m)^\s+uses:\s+([^\s]+)", workflow)
+    assert actions == [
+        "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+        "astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951",
+        "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+    ]
+    assert "persist-credentials: false" in workflow
+    assert "uv sync --locked" in workflow
+    assert 'uv run pytest -m perf -o addopts=""' in workflow
+    assert "scripts/build_exe.py --smoke" in workflow
+    assert "scripts/release_smoke.py" in workflow
+    assert "scripts/build_installer.py --skip-exe" in workflow
+
+    artifact_block = workflow.split("path: |", maxsplit=1)[1].split(
+        "if-no-files-found:", maxsplit=1
+    )[0]
+    assert [
+        line.strip() for line in artifact_block.splitlines() if line.strip().startswith("dist/")
+    ] == [
+        "dist/NeuralMeter.exe",
+        "dist/NeuralMeter-Setup-${{ steps.version.outputs.version }}.exe",
+        "dist/SHA256SUMS.txt",
+    ]
+
+
+def test_iscc_help_probe_uses_captured_python_wrapper() -> None:
+    workflow, body = _workflow_and_iscc_probe()
+
+    assert "$probe | uv run python -" in workflow
+    assert "$probeExit = $LASTEXITCODE" in workflow
+    assert "if ($probeExit -ne 0) { exit $probeExit }" in workflow
+    assert "$help = (& $iscc /? 2>&1 | Out-String)" not in workflow
+    assert "subprocess.run(" in body
+    assert "capture_output=True" in body
+    assert "result.stdout" in body
+    assert "result.stderr" in body
+
+
+@pytest.mark.parametrize("help_exit", [0, 1])
+def test_iscc_help_probe_accepts_major_6_banner_for_expected_exit(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    help_exit: int,
+) -> None:
+    result = SimpleNamespace(
+        returncode=help_exit,
+        stdout="Inno Setup 6 Command-Line Compiler\n",
+        stderr="Usage: iscc [options] scriptfile.iss\n",
+    )
+
+    exit_code, calls, stdout, stderr = _run_iscc_probe(monkeypatch, capsys, tmp_path, result=result)
+
+    assert exit_code == 0
+    assert stdout == f"Inno Setup 6 verified (help exit {help_exit}).\n"
+    assert stderr == ""
+    assert len(calls) == 1
+    argv, kwargs = calls[0]
+    assert argv == [str(tmp_path / "ISCC.exe"), "/?"]
+    assert kwargs == {
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": 15,
+        "check": False,
+    }
+
+
+@pytest.mark.parametrize(
+    "banner",
+    [
+        "Inno Setup 7 Command-Line Compiler\n",
+        "Inno Setup 60 Command-Line Compiler\n",
+        "Inno Setup command-line compiler\n",
+    ],
+)
+def test_iscc_help_probe_rejects_invalid_major_banner(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    banner: str,
+) -> None:
+    result = SimpleNamespace(returncode=1, stdout=banner, stderr="usage\n")
+
+    exit_code, calls, stdout, stderr = _run_iscc_probe(monkeypatch, capsys, tmp_path, result=result)
+
+    assert exit_code == 4
+    assert "ISCC major version 6 not verified" in stdout
+    assert stderr == ""
+    assert len(calls) == 1
+
+
+def test_iscc_help_probe_rejects_unexpected_exit_despite_major_6_banner(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    result = SimpleNamespace(
+        returncode=2,
+        stdout="Inno Setup 6 Command-Line Compiler\n",
+        stderr="compiler error\n",
+    )
+
+    exit_code, calls, stdout, stderr = _run_iscc_probe(monkeypatch, capsys, tmp_path, result=result)
+
+    assert exit_code == 3
+    assert "unexpected exit 2" in stdout
+    assert stderr == ""
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "run_error",
+    [
+        OSError("compiler launch failed"),
+        subprocess.TimeoutExpired(["ISCC.exe", "/?"], timeout=15),
+    ],
+    ids=["launch-error", "timeout"],
+)
+def test_iscc_help_probe_fails_closed_on_subprocess_error(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    run_error: Exception,
+) -> None:
+    exit_code, calls, stdout, stderr = _run_iscc_probe(
+        monkeypatch, capsys, tmp_path, result=None, run_error=run_error
+    )
+
+    assert exit_code == 2
+    assert "ISCC help query failed" in stdout
+    assert stderr == ""
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("compiler_env_present", [False, True])
+def test_iscc_help_probe_fails_closed_when_compiler_missing(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    compiler_env_present: bool,
+) -> None:
+    exit_code, calls, stdout, stderr = _run_iscc_probe(
+        monkeypatch,
+        capsys,
+        tmp_path,
+        result=None,
+        compiler_exists=False,
+        compiler_env_present=compiler_env_present,
+    )
+
+    assert exit_code == 2
+    assert "ISCC missing" in stdout
+    assert stderr == ""
+    assert calls == []
