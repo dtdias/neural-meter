@@ -99,13 +99,19 @@ function clear(host) {
 }
 
 function summary(host, label) {
-  host.setAttribute("role", "img");
+  // The host is a figure (not role=img) so the data table inside stays in the accessibility tree.
+  host.setAttribute("role", "figure");
   host.setAttribute("aria-label", label);
+  // The drawing is decorative for assistive tech; the sr-only table carries the data.
+  for (const svg of host.querySelectorAll("svg")) svg.setAttribute("aria-hidden", "true");
 }
 
 function appendTable(host, caption, header, rows) {
+  // The table lives inside a 1px clipped wrapper: a bare absolutely positioned table keeps its
+  // min-content width (nowrap cells), which widens the page and scrolls it horizontally.
+  const wrapper = document.createElement("div");
+  wrapper.className = "sr-only";
   const table = document.createElement("table");
-  table.className = "sr-only";
   const thead = document.createElement("thead");
   const headRow = document.createElement("tr");
   for (const cell of header) {
@@ -128,7 +134,8 @@ function appendTable(host, caption, header, rows) {
   }
   table.append(body);
   table.setAttribute("aria-label", caption);
-  host.append(table);
+  wrapper.append(table);
+  host.append(wrapper);
 }
 
 // Stacked bars per day. segments: [{ key, label, color, value(day) -> number|null }]

@@ -14,16 +14,21 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return _main(argv)
     except Exception as exc:  # noqa: BLE001 - diagnostics boundary; re-reported as exit 1
-        from neuralmeter import startup_log
-
-        try:
-            from neuralmeter.config import get_data_dir
-
-            data_dir = get_data_dir()
-        except Exception:
-            data_dir = Path(os.environ.get("TEMP", ".")) / "neuralmeter-startup"
-        startup_log.record_failure(data_dir, exc)
+        _record_startup_failure(exc)
         return 1
+
+
+def _record_startup_failure(exc: BaseException) -> None:
+    """Write the sanitized failure to the data dir; fall back to %TEMP% if the data dir fails."""
+    from neuralmeter import startup_log
+
+    try:
+        from neuralmeter.config import get_data_dir
+
+        data_dir = get_data_dir()
+    except Exception:
+        data_dir = Path(os.environ.get("TEMP", ".")) / "neuralmeter-startup"
+    startup_log.record_failure(data_dir, exc)
 
 
 def _main(argv: list[str] | None = None) -> int:
@@ -72,7 +77,8 @@ def _main(argv: list[str] | None = None) -> int:
         startup_log.install(get_data_dir())
         startup_log.set_phase("source_service")
         service = LocalSourceService(get_data_dir())
-    except OSError:
+    except OSError as exc:
+        _record_startup_failure(exc)
         print("Serviço local indisponível; verifique acesso às fontes autorizadas.")
         return 2
     try:

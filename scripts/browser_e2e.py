@@ -1059,6 +1059,292 @@ def _contrast_audit(page: Page) -> dict:
     )
 
 
+_SERIES_MODELS = ("claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5")
+_SCROLL_OVERFLOW_JS = """
+() => {
+  const vw = window.innerWidth;
+  const doc = document.documentElement;
+  const violations = [];
+  for (const el of document.querySelectorAll('body *')) {
+    if (el.closest('.sr-only')) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width === 0 && r.height === 0) continue;
+    if (r.right <= vw + 1) continue;
+    // Overflow is allowed only inside a declared scroll container (table wrap, horizontal nav).
+    let anc = el.parentElement;
+    let declared = false;
+    while (anc && anc !== document.body) {
+      const cs = getComputedStyle(anc);
+      if (/(auto|scroll|hidden)/.test(cs.overflowX) && anc.scrollWidth > anc.clientWidth) {
+        declared = true;
+        break;
+      }
+      anc = anc.parentElement;
+    }
+    if (!declared) {
+      const cls = (el.getAttribute('class') || '').toString().slice(0, 40);
+      violations.push(`${el.tagName.toLowerCase()}.${cls}@${Math.round(r.right)}`);
+    }
+  }
+  return {
+    viewport: vw,
+    documentScrollWidth: doc.scrollWidth,
+    documentClientWidth: doc.clientWidth,
+    undeclaredViolationCount: violations.length,
+    undeclaredViolations: violations.slice(0, 12),
+  };
+}
+"""
+
+
+def _synthetic_series_snapshot() -> dict:
+    """Deterministic synthetic snapshot with filled 30-day series (no provider, no user data)."""
+    now = datetime.now(UTC).replace(microsecond=0)
+
+    def iso(value: datetime) -> str:
+        return value.isoformat().replace("+00:00", "Z")
+
+    def model_row(model: str, scale: float, index: int) -> dict:
+        inp = int(scale * (1200 + 340 * index))
+        out = int(scale * (480 + 150 * index))
+        return {
+            "model": model,
+            "input_tokens": inp,
+            "output_tokens": out,
+            "cache_read_tokens": int(inp * 3.1),
+            "cache_write_tokens": int(inp * 0.22),
+            "calculated_input_tokens": inp,
+            "calculated_output_tokens": out,
+            "calculated_input_rows": 1,
+            "calculated_output_rows": 1,
+            "coverage_partial": False,
+            "unknown_timestamp_rows": 0,
+        }
+
+    def history(seed: int, scale: float) -> dict:
+        period_rows = {
+            "today": [model_row(m, scale * (1 - 0.2 * i), i) for i, m in enumerate(_SERIES_MODELS)],
+            "last_7_days": [
+                model_row(m, scale * 6 * (1 - 0.15 * i), i) for i, m in enumerate(_SERIES_MODELS)
+            ],
+            "history": [
+                model_row(m, scale * 24 * (1 - 0.1 * i), i) for i, m in enumerate(_SERIES_MODELS)
+            ],
+        }
+        days = []
+        for offset in range(30, 0, -1):
+            day = (now - timedelta(days=offset - 1)).date().isoformat()
+            wave = 0.55 + 0.45 * abs(((offset * 7 + seed) % 11) - 5) / 5
+            days.append(
+                {
+                    "date": day,
+                    "models": [
+                        {
+                            "model": m,
+                            "input_tokens": int(9000 * wave * (0.6 + 0.25 * i)),
+                            "output_tokens": int(3200 * wave * (0.6 + 0.25 * i)),
+                            "cache_read_tokens": int(26000 * wave * (0.6 + 0.25 * i)),
+                            "cache_write_tokens": int(1900 * wave * (0.6 + 0.25 * i)),
+                        }
+                        for i, m in enumerate(_SERIES_MODELS)
+                    ],
+                }
+            )
+        hourly = []
+        for hour in range(24):
+            peak = max(0.0, 1 - abs(hour - 15) / 9)
+            value = 0.15 + peak * (1.0 + 0.2 * ((hour * 3 + seed) % 4))
+            hourly.append(
+                {
+                    "hour": hour,
+                    "input_tokens": int(2600 * value),
+                    "output_tokens": int(900 * value),
+                    "cache_read_tokens": int(7800 * value),
+                    "cache_write_tokens": int(520 * value),
+                }
+            )
+        totals_rows = period_rows["history"]
+        return {
+            "periods": {
+                name: {
+                    "models": rows,
+                    "partial": False,
+                    "coverage_partial": False,
+                    "range_is_complete": False,
+                    "boundary_start_local": None,
+                    "boundary_end_local": None,
+                    "observed_start": None,
+                    "observed_end": None,
+                }
+                for name, rows in period_rows.items()
+            },
+            "models": totals_rows,
+            "totals": {
+                "input_tokens": sum(r["input_tokens"] for r in totals_rows),
+                "output_tokens": sum(r["output_tokens"] for r in totals_rows),
+                "calculated_input_tokens": sum(r["calculated_input_tokens"] for r in totals_rows),
+                "calculated_output_tokens": sum(r["calculated_output_tokens"] for r in totals_rows),
+            },
+            "series": {
+                "days": days,
+                "top_models": list(_SERIES_MODELS),
+                "other_model": None,
+                "hourly_today": hourly,
+                "window_days": 30,
+            },
+        }
+
+    def source(status: str, consent: bool, quotas: list, history_block: dict | None) -> dict:
+        base = {
+            "status": status,
+            "status_label": "Dados disponíveis" if status == "available" else "Desconhecido",
+            "consent": consent,
+            "installed": status == "available",
+            "auth_status": "Autenticado" if status == "available" else "unknown",
+            "discovery_status": "available" if status == "available" else "unknown",
+            "version": None,
+            "observed_at": iso(now - timedelta(minutes=2)) if status == "available" else None,
+            "quotas": quotas,
+            "buckets": [],
+            "models": [],
+            "periods": {},
+            "totals": {
+                "input_tokens": None,
+                "output_tokens": None,
+                "calculated_input_tokens": None,
+                "calculated_output_tokens": None,
+            },
+            "coverage_partial": False,
+            "identity_known": status == "available",
+        }
+        if history_block is not None:
+            base.update(history_block)
+        return base
+
+    def quota(label: str, percent: int, hours: float) -> dict:
+        return {
+            "label": label,
+            "percent": percent,
+            "used_percent": percent,
+            "reset_at": iso(now + timedelta(hours=hours)),
+            "reset_state": "valid",
+        }
+
+    return {
+        "sources": {
+            "claude": source(
+                "available", True, [quota("5 horas", 58, 2.5), quota("7 dias", 31, 70)], None
+            ),
+            "codex": source(
+                "available", True, [quota("Principal", 23, 3.2), quota("Secundária", 64, 96)], None
+            ),
+            "antigravity_cli": source("unknown", False, [], None),
+            "claude_history": source("available", True, [], history(3, 1.0)),
+            "codex_history": source("available", True, [], history(8, 0.7)),
+            "antigravity": source("unknown", False, [], None),
+        }
+    }
+
+
+def _series_layout_gate(browser, origin: str, report: dict) -> None:
+    """Overflow gate with filled series: themes x viewports x CSS zoom/DPR 1, 1.5, 2.
+
+    Series charts used to leave a page-wide horizontal scroll (1720 px on a 1440 px viewport)
+    through the screen-reader table of the charts. This gate fails if that returns.
+    """
+    snapshot_body = json.dumps(_synthetic_series_snapshot())
+    for theme in THEMES:
+        for target_width, target_height in VIEWPORTS:
+            for zoom in DPRS:
+                width = round(target_width / zoom)
+                height = round(target_height / zoom)
+                context = browser.new_context(
+                    viewport={"width": width, "height": height},
+                    device_scale_factor=zoom,
+                )
+                report["series_layout_contexts_created"] += 1
+                try:
+                    context.set_default_timeout(15_000)
+                    context.set_default_navigation_timeout(15_000)
+                    page = context.new_page()
+                    page.route(
+                        "**/api/snapshot*",
+                        lambda route, *_args: route.fulfill(
+                            status=200, content_type="application/json", body=snapshot_body
+                        ),
+                    )
+                    _wait_page(page, origin)
+                    page.get_by_label("Tema").select_option(theme)
+                    page.reload(wait_until="domcontentloaded")
+                    page.locator('#source-cards[aria-busy="false"]').wait_for(timeout=6000)
+                    page.get_by_text("Consumo por modelo", exact=True).first.click()
+                    history_select = page.locator("select").filter(
+                        has=page.locator("option", has_text="Claude")
+                    )
+                    claude_option = next(
+                        text
+                        for text in history_select.first.locator("option").all_inner_texts()
+                        if "Claude" in text
+                    )
+                    history_select.first.select_option(label=claude_option)
+                    page.get_by_text("Visão geral", exact=True).first.click()
+                    page.evaluate(
+                        "zoom => { document.documentElement.style.zoom = String(zoom); }", zoom
+                    )
+                    page.locator("#chart-daily svg").first.wait_for(timeout=6000)
+                    # Accessibility: each chart host is a named figure whose data table is in the
+                    # accessibility tree, and the drawing itself is hidden from assistive tech.
+                    for chart_id in ("chart-daily", "chart-donut", "chart-hourly", "chart-mix"):
+                        host = page.locator(f"#{chart_id}")
+                        assert host.get_attribute("role") == "figure", chart_id
+                        assert host.get_attribute("aria-label"), chart_id
+                        assert host.get_by_role("table").count() == 1, (chart_id, theme, zoom)
+                        assert host.locator("svg").first.get_attribute("aria-hidden") == "true", (
+                            chart_id
+                        )
+                    measured = page.evaluate(_SCROLL_OVERFLOW_JS)
+                    dpr = page.evaluate("devicePixelRatio")
+                    document_overflow = max(
+                        0, measured["documentScrollWidth"] - measured["documentClientWidth"]
+                    )
+                    _assert_horizontal_overflow(
+                        document_overflow,
+                        measurement="document",
+                        css_zoom=zoom,
+                        dpr=dpr,
+                        diagnostics=measured,
+                    )
+                    if measured["undeclaredViolationCount"]:
+                        raise AssertionError(
+                            {
+                                "theme": theme,
+                                "viewport": [target_width, target_height],
+                                "zoom": zoom,
+                                **measured,
+                            }
+                        )
+                    report["series_layout_gate"].append(
+                        {
+                            "theme": theme,
+                            "target_raster_px": [target_width, target_height],
+                            "viewport_css_px": [width, height],
+                            "css_zoom": zoom,
+                            "dpr": dpr,
+                            "document_overflow_px": document_overflow,
+                            "undeclared_overflow_count": measured["undeclaredViolationCount"],
+                        }
+                    )
+                finally:
+                    try:
+                        context.close()
+                    finally:
+                        report["series_layout_contexts_closed"] += 1
+    report["assertions"].append(
+        "series layout overflow gate: 3 themes x 2 viewports x CSS zoom/DPR 1, 1.5, 2; "
+        "document overflow within allowance; no undeclared overflowing element"
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     global SOURCE_MANIFEST_PATH, SOURCE_MANIFEST_SHA256
     if os.name == "nt" and hasattr(signal, "SIGBREAK"):
@@ -1117,6 +1403,9 @@ def main(argv: list[str] | None = None) -> int:
         "matrix_contexts_created": 0,
         "matrix_contexts_closed": 0,
         "matrix_context_close_errors": [],
+        "series_layout_contexts_created": 0,
+        "series_layout_contexts_closed": 0,
+        "series_layout_gate": [],
         "main_context_id": None,
         "owned_contexts": {},
         "dashboard_server_close": {
@@ -2756,6 +3045,9 @@ def main(argv: list[str] | None = None) -> int:
                     "18 bundled-UI screenshots; 3 themes × 2 rasters; actual CSS zoom 1, 1.5, 2"
                 )
                 mark_phase("visual_matrix_complete")
+                mark_phase("series_layout_gate_started")
+                _series_layout_gate(browser, dashboard.url, report)
+                mark_phase("series_layout_gate_complete")
 
                 # UI shutdown is local API action only; no OS process is terminated by E2E.
                 page.get_by_role("button", name="Encerrar NeuralMeter").click()
@@ -2934,6 +3226,7 @@ def main(argv: list[str] | None = None) -> int:
             or not report["playwright_manager_stopped"]
             or report["matrix_contexts_created"] != report["matrix_contexts_closed"]
             or report["matrix_context_close_errors"]
+            or report["series_layout_contexts_created"] != report["series_layout_contexts_closed"]
         ):
             report["status"] = "FAIL"
             raise AssertionError("owned browser or dashboard resources did not close")

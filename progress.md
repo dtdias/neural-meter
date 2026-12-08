@@ -1,5 +1,68 @@
 # Progresso - NeuralMeter v1.0
 
+## Etapa RELEASE-0.4.1 — correções pós-0.4.0 — 2026-12-08 (Fase 1, sem commit, branch `fix/release-0.4.1` de `dev` `6467689`)
+- Entrega A: PR #46 (`docs: botão de download direto para o instalador`) mergeado em `dev` (merge `6467689`).
+- `startup_log.sanitize`: guarda início (500) e fim (1500) com marcador de corte; a linha da exceção sobrevive a traceback longo. Testes `test_deep_traceback_keeps_head_and_exception_line`.
+- `__main__`: ramo `OSError` do serviço local grava o motivo via `_record_startup_failure` (fallback `%TEMP%\neuralmeter-startup` se o diretório de dados falhar); exit code 2 mantido. Testes de ramo e fallback.
+- faulthandler: comentário documenta que saída nativa não passa por sanitize (só local). Sem mudança de comportamento.
+- ARIA: host do gráfico `role="figure"` com `aria-label`; SVG `aria-hidden="true"`; tabela `sr-only` acessível como filha. E2E asserta, para os 4 gráficos e 18 combinações, figure + tabela na árvore de acessibilidade + SVG oculto. Ressalva ARIA da 0.4.0 resolvida.
+- Bump para 0.4.1 (`pyproject.toml`, `__init__.py`, `uv.lock`). README pt/en em 0.4.1; teste `test_readme_download_links_match_package_version` checa URLs, label e tamanho.
+- Notas `docs/release-notes/RELEASE_NOTES_0.4.1.md` (sem seção de ressalvas, sem termos de pré-lançamento).
+- Build: `build_exe --smoke` exit 0; `build_installer --skip-exe` exit 0. `NeuralMeter.exe` `02b4d2a2742fc97b81e3f475b8949608ae045d1b3196e8cc36f2104e3919cc35` (49 171 667 bytes); `NeuralMeter-Setup-0.4.1.exe` `c09a599be6e963ca9c33150c6e7cd94493c787531dd8bf1524c47a665072f9e3` (50 658 933 bytes).
+- Smoke 30× seguidas no exe: 30 passed, 0 failed; nenhum `startup-error.log` nas evidências.
+- Gates: pytest `851 passed, 2 deselected`; perf marker `2 passed`; ruff check/format ok; diff-check exit 0; E2E PASS (`assertions=25`, `navigation_abort_candidates=0`; manifesto `db8ab4db…ca59`); perf_web_check e perf_check `fails: []`.
+- Metadados do E2E: esta entrada foi escrita após a execução do E2E (só documentação).
+- Veredito do supervisor: **APROVADO COM RESSALVAS** para `fix/release-0.4.1`. Usuário autorizou publicar (PR dev→main, tag `v0.4.1`, Release).
+- Ajuste de texto nas notas: "No rastro de erro do Python, a pasta do perfil e o nome da conta do Windows são substituídos antes de gravar." Teste de metadados 17/17; diff-check exit 0.
+- Ressalvas para 0.4.2 (não bloqueiam 0.4.1):
+  - Barras e fatias com `tabindex` dentro de SVG `aria-hidden`: foco em elemento oculto. Corrigir com `aria-hidden-focus` ou removendo o foco dos elementos decorativos.
+  - Legenda do donut repete a tabela de dados (duplicação para leitor de tela).
+  - `role`/`aria-label` do host persistem no estado vazio (sem dados).
+  - Porta ocupada (`OSError` de bind do Dashboard) não grava `startup-error.log`.
+  - faulthandler nativo não passa por `sanitize` (saída local; documentado no código).
+  - Leitor de tela real não testado; a verificação é pela árvore de acessibilidade do Playwright.
+
+## Etapa DOCS-DOWNLOAD-BUTTON — botão de download direto no README — 2026-12-08 (Fase 1, sem commit, branch `docs/download-button` de `dev` `c835c4c`)
+- README.md e README.en.md: botão `for-the-badge` (Windows) logo abaixo do hero, apontando para `releases/download/v0.4.0/NeuralMeter-Setup-0.4.0.exe`; linha pequena com instalador por usuário, Windows 11 x64, tamanho ≈48 MiB, portátil `NeuralMeter.exe` e link para outras opções/SHA-256 (`releases/latest`). Links "Download" dos atalhos e bullet do instalador na seção Instalação apontam para o mesmo instalador.
+- Verificação do asset: `gh release view v0.4.0` lista `NeuralMeter-Setup-0.4.0.exe` (50 657 949 bytes, `uploaded`, release não draft e não prerelease). HTTP: `releases/download/v0.4.0/NeuralMeter-Setup-0.4.0.exe` responde 302 para o storage e depois 200 (`Content-Length 50657949`, `Content-Disposition: attachment; filename=NeuralMeter-Setup-0.4.0.exe`).
+- Teste novo `tests/test_release_metadata.py::test_readme_direct_download_link_matches_package_version`: a URL direta é montada a partir de `neuralmeter.__version__`; ao subir a versão, o teste falha até o README apontar para o novo asset.
+- Release publicada não alterada; nenhum asset adicionado.
+
+## Etapa RELEASE-0.4.0 — PUBLICADA — 2026-12-08
+- Commit da release: `de9bb73` (`chore(release): prepara v0.4.0 com diagnóstico de startup`), branch `chore/release-0.4.0` (apagada local e remota após merge).
+- PR #42 `chore/release-0.4.0` → `dev`: merge commit `c747311`.
+- PR #43 `dev` → `main`: merge commit `05cf3d5`. Check `windows` pass (3m9s). Título corrigido depois do merge para `chore(release): NeuralMeter v0.4.0 (dev → main)` (a primeira escrita saiu sem o título certo, depois corrigido via Python/`gh pr edit`; verificado por codepoints).
+- Tag anotada `v0.4.0` em `05cf3d5`, pushed.
+- GitHub Release: https://github.com/dtdias/neural-meter/releases/tag/v0.4.0 (`latest`, não prerelease, alvo `main`, título `NeuralMeter 0.4.0`). Assets: `NeuralMeter-Setup-0.4.0.exe`, `NeuralMeter.exe`, `SHA256SUMS.txt`.
+- Hashes verificados pós-download (pasta `L-download-verify`): `NeuralMeter.exe` `55fc3038d168ef1821e492a6c80cf49c6cff94d71fddb82892e88734f6196c49`; `NeuralMeter-Setup-0.4.0.exe` `46320475759f8e769bc9d04ca3c3ea6f5e9dea0c3a794c0aa7f6a58083686553`; `SHA256SUMS.txt` idêntico ao local. Digests da API batem.
+- Árvore do merge vs. release: `git diff --stat de9bb73 05cf3d5 -- src scripts packaging pyproject.toml uv.lock` vazio.
+- Falha de startup do smoke: 1 falha em 113 execuções pós-correção do harness. Conta por exe: `b0cb…9005` 33 (smoke3x 3 com 1 falha; repro 15 + 15 sem falha); `0b60…27d7` 20; `339952…c71` 30; `55fc…c49c` 30. Não reproduzida; causa não isolada. Duas falhas de harness anteriores à correção de `perf_check` ficam fora da taxa.
+- Ressalvas do supervisor mantidas: `sanitize` com início do traceback (→ 0.4.1), faulthandler local sem sanitize, ramo `OSError` sem log, HUD nativo e instalação real não provados, manifesto E2E novo `4ccf3617…9d24`.
+
+## Etapa DOCS-README-HERO — README moderno, hero e capturas; fix de overflow do dashboard — 2026-12-08 (Fase 1, sem commit, branch `docs/readme-hero`)
+- README.md (pt-BR) e README.en.md reescritos: hero, badges, recursos, capturas, instalação (Setup e portátil, SHA-256 via notas), primeiros passos, fontes suportadas, diagrama Mermaid, privacidade, desenvolvimento, estrutura, licença MIT. Afirmações conferidas contra código e notas 0.4.0; sem assinatura, outras plataformas, Gemini standalone ou ChatGPT Web.
+- Hero original (vectorcraft, 1280×400): `docs/assets/hero-pt.png` e `hero-en.png` (+ `.svg` com texto em curvas); fontes `assets/hero-pt.vectorcraft` e `assets/hero-en.vectorcraft`. Removidos, sem referência e com texto obsoleto: `assets/hero.{svg,png,vectorcraft}`, `docs/assets/readme-hero-{pt,en}.svg`.
+- Capturas com dados sintéticos (`docs/images/`): `dashboard-dark.png` e `dashboard-light.png` (1440×1500, topo com visão geral e tendência), `hud-expanded.png`, `hud-compact.png`. Dados de série vindos de mock de `/api/snapshot` no Playwright e de payload fixo no HUD (clock fixo).
+- BUG DE PRODUTO corrigido — overflow horizontal do dashboard com séries preenchidas: página com 1720 px em viewport 1440 (1377 px em 800). Causa: a tabela de dados para leitor de tela de cada gráfico (`src/neuralmeter/web_assets/charts.js`, `appendTable`) era `table.sr-only` direto no `div.chart-host`. `.sr-only` tem `white-space: nowrap`, então as células fixam a tabela em 860 px; a tabela é `position:absolute` e isso estende a rolagem da página. Correção: a tabela fica dentro de um wrapper `div.sr-only` (1 px, `overflow:hidden`), que não contribui para o overflow. Testes de variantes (`contain`, `clip-path`, `white-space`, `table-layout`) não resolviam; só o `overflow:hidden` no host resolvia, mas cortaria tooltips.
+- Pós-correção: `scrollWidth == innerWidth` em 1440×900 e 800×600, temas Grafite/Claro, com séries. Elementos visíveis além do viewport restantes estão dentro de contêineres com rolagem declarada (`div.table-wrap`, `nav`), também sem séries (pré-existente, por design).
+- E2E estendido (`scripts/browser_e2e.py`): `_series_layout_gate` cobre 3 temas × 2 viewports × zoom/DPR 1, 1.5, 2 (18 contextos) com snapshot sintético de séries. Asserta overflow do documento dentro da tolerância existente e zero elementos não declarados além do viewport. Contadores `series_layout_contexts_created/closed` entram na condição de PASS.
+- Achado pré-existente, não corrigido: flake de `/api/snapshot` ERR_ABORTED classificado como candidato correlacionado (`navigation_abort_candidates`), sem `failed_requests`.
+- Execução final (árvore atual): E2E `Browser E2E: PASS | assertions=25 | screenshots=26 | external=0 | expected_abort=0 | navigation_abort_candidates=1 | page_errors=0 | console_warn_error=0` (manifesto de binding `f25f7c03…d7d7`; cenário de séries: 18 entradas, 18 contextos criados e fechados, 0 elementos não declarados, overflow do documento máx. 1 px em zoom 1.5/DPR 1.5, dentro da tolerância). Candidato de abort: flake pré-existente correlacionado, sem `failed_requests`.
+- Gates finais: pytest `846 passed, 2 deselected in 75.65s`; ruff check `All checks passed!`; ruff format `112 files already formatted`; diff-check exit 0; perf_web_check `fails: []`.
+- Veredito do supervisor: **APROVADO COM RESSALVAS** para `docs/readme-hero`. Entrega em `dev` via dois commits (fix do overflow e docs/README).
+- Controle negativo (`S-control\`): `charts.js` revertido para HEAD (sem wrapper), E2E com manifesto novo: FAIL no gate de séries. Erro: `overflow_px: 577, allowed_px: 0, css_zoom 1, dpr 1, documentScrollWidth 1377, documentClientWidth 800` (800×600). `charts.js` restaurado: SHA-256 `032a82122d8a51d3cca521e979b8cecb173b4d5ddeb9ea11762f4b877cc47b4e` (igual ao aprovado).
+- Ressalva ARIA (ticket futuro): o host do gráfico tem `role="img"` (`charts.js` `summary()`), o que torna a tabela `sr-only` filha apresentacional; a leitura por tecnologia assistiva pode não expor a tabela. Corrigir em tarefa própria de acessibilidade, sem misturar com o fix de overflow.
+- Metadados dos heros: `.vectorcraft` com `author` e `authorTitle` vazios; PNGs só com `Title` (`hero-pt`/`hero-en`) e data de criação; SVG sem metadados pessoais. Sem usuário, caminho ou e-mail.
+- Ressalva de flake: `navigation_abort_candidates=1` (ERR_ABORTED de `/api/snapshot`, correlacionado) segue intermitente; investigar em tarefa própria.
+
+## Etapa DOCS-RELEASE-NOTES-DIR — notas de release movidas para `docs/release-notes/` — 2026-12-08 — APROVADO pelo supervisor e entregue em `dev`
+- Veredito do supervisor: **APROVADO**. Entrega: commit `docs: move release notes para docs/release-notes` em `docs/release-notes-dir`, PR → `dev` com merge commit, branch local e remota apagadas. `main` não autorizado nesta etapa.
+- Gates: pytest `846 passed, 2 deselected`; ruff check/format ok; diff-check exit 0; graphify exit 0.
+- Branch `docs/release-notes-dir` a partir de `dev` `c747311`.
+- `git mv` das cinco notas da raiz para `docs/release-notes/` (renomes 100%, sem mudança de conteúdo): `RELEASE_NOTES_0.2.0.md`, `0.2.1`, `0.2.2`, `0.3.0`, `0.4.0`.
+- `tests/test_release_metadata.py`: caminho da nota 0.4.0 atualizado; novo teste `test_release_notes_live_in_docs_not_root` (nenhuma nota na raiz; todas as cinco em `docs/release-notes/`).
+- Referências: busca case-insensitive `release[_ -]?notes` em README, AGENTS, workflows e scripts: sem caminho citado. `progress.md` mantém o histórico (não reescrito).
+
 ## Etapa RELEASE-0.4.0 — investigação run 3 e diagnóstico de startup (sem commit) — 2026-12-08
 - Falha única: smoke run 3 (exe `b0cb…9005`) saiu com exit 1 antes do Qt-ready; stdout/stderr 0 bytes; `owned_tree_stopped: true`. Não reproduzida: 15 runs sem intervalo + 15 com 5 s no exe `b0cb…9005` (30/30), 20/20 no exe instrumentado `0b60…27d7`, 30/30 no exe `339952…c71`. Taxa: 1 falha em 113 execuções pós-correção do harness (33 do exe `b0cb…9005` = smoke3x 3 runs com 1 falha + 15 + 15 sem falha; 20 do `0b60…27d7`; 30 do `339952…c71`; 30 do `55fc…c49c`). Conta anterior "1/51" estava errada e foi substituída. Duas falhas de harness em `smoke-evidence` e `smoke-evidence-2` são anteriores à correção de `perf_check` e ficam fora da taxa. Causa não isolada.
 - Hipóteses ranqueadas (sem prova): (1) exceção Python antes do Qt-ready engolida por `console=False` (`packaging/neuralmeter.spec:71`; pontos: `ui/app.py` `_run_shared_app`, `__main__.py` `_main`); (2) extração onefile `_MEI*` ou bloqueio do bootloader por antivírus; (3) corrida em `ui/settings.py:194-199` (`os.replace`) ou SQLite WAL (`db.py:489-490`), improvável com scratch isolado; (4) single-instance descartado (não há lock no produto).
