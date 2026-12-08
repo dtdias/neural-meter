@@ -45,7 +45,7 @@
 - Format: `uv run ruff format .`
 - `uv run neuralmeter [--port PORT] [--no-browser]` abre Dashboard e HUD (padrão Dashboard `127.0.0.1:8766`); `--no-browser` não desliga HUD/servidor; `--port 0` escolhe porta efêmera. `--server-only` legado retorna exit 2, sem bind/socket.
 - Desempenho deve medir runtime combinado e separar limites HTTP/Qt; não prova quota real nem renderização. `uv run python scripts/perf_web_check.py [--json]`; `uv run python scripts/perf_check.py [--json]` requer harness do runtime combinado.
-- E2E da UI local: `uv run --with playwright python scripts/browser_e2e.py`; fixtures sintéticas isoladas, Chrome headless, 18 capturas com CSS `zoom` real 1/1.5/2 e DPR separado. CSS zoom não comprova zoom da toolbar nem DPI físico; relatório deve declarar limite.
+- E2E da UI local: `uv run --with playwright python scripts/browser_e2e.py`; fixtures sintéticas isoladas, Chromium empacotado do Playwright headless (não o Chrome do sistema; `NM_E2E_CHANNEL=chrome` só para comparação, pois o Chrome do sistema recebe injeção de extensão externa), 18 capturas com CSS `zoom` real 1/1.5/2 e DPR separado. CSS zoom não comprova zoom da toolbar nem DPI físico; relatório deve declarar limite.
 - Gerar ícones (PNG/ICO a partir de assets/logo.svg): `uv run python scripts/build_icons.py`
 - Build exe: `uv run python scripts/build_exe.py --smoke` (gera `dist/NeuralMeter.exe`; `--self-test` = smoke sem UI)
 - Build installer: `uv run python scripts/build_installer.py [--skip-exe]` (gera somente `dist/NeuralMeter-Setup-<v>.exe`; ISCC ausente → exit 2 e dica winget)

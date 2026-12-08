@@ -71,10 +71,27 @@ def _check_local_web() -> None:
             dashboard.close()
 
 
+HUD_ICON_NAMES = ("gauge", "claude", "codex", "antigravity", "history")
+
+
+def _check_hud_icons() -> None:
+    """Fails when any vector HUD icon is absent from the bundle (frozen or source tree)."""
+    from neuralmeter.ui import hud_theme
+
+    missing = []
+    for name in HUD_ICON_NAMES:
+        path = hud_theme.ICON_DIR / f"{name}.svg"
+        if not path.is_file() or b"<svg" not in path.read_bytes()[:4096]:
+            missing.append(name)
+    if missing:
+        raise RuntimeError(f"HUD icons missing from bundle: {','.join(missing)}")
+
+
 CHECKS: list[tuple[str, Callable[[], None]]] = [
     ("qt_imports", _check_qt),
     ("db_migrate", _check_db),
     ("app_icon", _check_icon),
+    ("hud_icons", _check_hud_icons),
     ("cli_connectors", _check_cli_connectors),
     ("collections_abc", _check_collections_abc),
     ("local_web_loopback", _check_local_web),

@@ -7,7 +7,6 @@ import hmac
 import json
 import os
 import secrets
-import shutil
 import subprocess
 import threading
 import time
@@ -30,8 +29,20 @@ MAX_CLI_STDERR_BYTES = 16 * 1024
 _IDENTITY_KEY = secrets.token_bytes(32)
 
 
-def _run_cli_metadata(executable: str, arguments: list[str], timeout: float) -> bytes | None:
-    """Run fixed read-only metadata subcommand with byte-bounded pipe readers."""
+CLI_WAIT_SLICE_SECONDS = 0.1
+
+
+def _run_cli_metadata(
+    executable: str,
+    arguments: list[str],
+    timeout: float,
+    cancel_event: threading.Event | None = None,
+) -> bytes | None:
+    """Run fixed read-only metadata subcommand with byte-bounded pipe readers.
+
+    The wait is sliced (CLI_WAIT_SLICE_SECONDS) so a cancel event stops only this child,
+    promptly, without blocking the caller for the full timeout.
+    """
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     env = os.environ.copy()
     for name in (
@@ -84,12 +95,23 @@ def _run_cli_metadata(executable: str, arguments: list[str], timeout: float) -> 
     stderr_thread = threading.Thread(target=drain_stderr, daemon=True)
     stdout_thread.start()
     stderr_thread.start()
+    deadline = time.monotonic() + timeout
     try:
-        process.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait(timeout=0.5)
-        return None
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                process.kill()
+                process.wait(timeout=0.5)
+                return None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                process.kill()
+                process.wait(timeout=0.5)
+                return None
+            try:
+                process.wait(timeout=min(CLI_WAIT_SLICE_SECONDS, remaining))
+                break
+            except subprocess.TimeoutExpired:
+                continue
     finally:
         stdout_thread.join(timeout=0.2)
         stderr_thread.join(timeout=0.2)
@@ -121,14 +143,119 @@ class CliSnapshot:
     auth_status: str = "unknown"
 
 
-def discover_claude() -> str | None:
-    """Find only named CLI executable, never cwd-relative project executables."""
-    known = Path.home() / ".local" / "bin" / "claude.exe"
-    found = shutil.which("claude.exe") or shutil.which("claude")
-    for candidate in (str(known), found):
-        if candidate and Path(candidate).is_absolute() and Path(candidate).is_file():
-            return str(Path(candidate).resolve())
+_CLAUDE_POSITIVE_TTL = 300.0
+_CLAUDE_NEGATIVE_TTL = 30.0
+_claude_discovery: dict[tuple, tuple[float, str | None, int | None]] = {}
+_claude_discovery_lock = threading.Lock()
+AUTH_STATUS_TIMEOUT = 10.0
+
+
+def _windows_arch() -> str | None:
+    raw = (
+        os.environ.get("PROCESSOR_ARCHITEW6432") or os.environ.get("PROCESSOR_ARCHITECTURE") or ""
+    ).upper()
+    if raw == "ARM64":
+        return "arm64"
+    if raw in {"AMD64", "X86_64", "X64"}:
+        return "x64"
     return None
+
+
+def _trusted_path_dirs() -> list[Path]:
+    """Absolute PATH entries only; relative, empty and '.' entries never trusted."""
+    directories: list[Path] = []
+    for raw_entry in os.environ.get("PATH", "").split(os.pathsep):
+        entry = raw_entry.strip()
+        if len(entry) >= 2 and entry[0] == entry[-1] == '"':
+            entry = entry[1:-1].strip()
+        if not entry or entry in {".", ".."}:
+            continue
+        directory = Path(entry).expanduser()
+        if directory.is_absolute():
+            directories.append(directory)
+    return directories
+
+
+def _npm_native_candidates(prefix: Path, arch: str | None) -> list[Path]:
+    """Native claude.exe of npm prefix: package bin or platform package (no shim execution)."""
+    scope = prefix / "node_modules" / "@anthropic-ai"
+    found = [scope / "claude-code" / "bin" / "claude.exe"]
+    if arch is not None:
+        platform_pkg = f"claude-code-win32-{arch}"
+        found.append(scope / platform_pkg / "claude.exe")
+        found.append(
+            scope / "claude-code" / "node_modules" / "@anthropic-ai" / platform_pkg / "claude.exe"
+        )
+    return found
+
+
+def _discover_claude_uncached() -> str | None:
+    directories = _trusted_path_dirs()
+    arch = _windows_arch()
+    candidates: list[Path] = [Path.home() / ".local" / "bin" / "claude.exe"]
+    candidates.extend(directory / "claude.exe" for directory in directories)
+    prefixes: list[Path] = []
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        prefixes.append(Path(appdata) / "npm")
+    for directory in directories:
+        try:
+            if any((directory / name).is_file() for name in ("claude.cmd", "claude.ps1", "claude")):
+                prefixes.append(directory)
+        except OSError:
+            continue
+    for prefix in prefixes:
+        candidates.extend(_npm_native_candidates(prefix, arch))
+    for candidate in candidates:
+        try:
+            if candidate.is_absolute() and candidate.is_file():
+                return str(candidate.resolve())
+        except OSError:
+            continue
+    return None
+
+
+def discover_claude() -> str | None:
+    """Find the native Claude Code executable without executing shims or cwd entries.
+
+    Known per-user install, absolute PATH claude.exe, then native binaries of npm prefixes
+    (direct or derived from absolute PATH shims). Results cached per environment; positive
+    hits revalidated by mtime, negative hits expire after a short TTL.
+    """
+    key = (
+        os.environ.get("PATH", ""),
+        os.environ.get("APPDATA", ""),
+        str(Path.home()),
+        _windows_arch(),
+    )
+    now = time.monotonic()
+    with _claude_discovery_lock:
+        cached = _claude_discovery.get(key)
+    if cached is not None:
+        stored_at, found, stamp = cached
+        ttl = _CLAUDE_POSITIVE_TTL if found is not None else _CLAUDE_NEGATIVE_TTL
+        if now - stored_at < ttl and _stamp(found) == stamp:
+            return found
+    found = _discover_claude_uncached()
+    with _claude_discovery_lock:
+        _claude_discovery[key] = (now, found, _stamp(found))
+        if len(_claude_discovery) > 16:
+            _claude_discovery.pop(next(iter(_claude_discovery)))
+    return found
+
+
+def _stamp(path: str | None) -> int | None:
+    if path is None:
+        return None
+    try:
+        return Path(path).stat().st_mtime_ns
+    except OSError:
+        return None
+
+
+def clear_discovery_cache() -> None:
+    with _claude_discovery_lock:
+        _claude_discovery.clear()
 
 
 def cli_version(executable: str) -> str | None:
@@ -139,9 +266,14 @@ def cli_version(executable: str) -> str | None:
     return value[:100] if value and all(char.isprintable() for char in value) else None
 
 
-def cli_auth_status(executable: str) -> str:
+def cli_auth_status(executable: str, cancel_event: threading.Event | None = None) -> str:
     """Run documented read-only auth status; discard identity and all raw output."""
-    raw = _run_cli_metadata(executable, ["auth", "status", "--json"], 3)
+    raw = _run_cli_metadata(
+        executable,
+        ["auth", "status", "--json"],
+        AUTH_STATUS_TIMEOUT,
+        cancel_event=cancel_event,
+    )
     if raw is None:
         return "unsupported_auth"
     try:
@@ -243,14 +375,22 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def read_usage(*, timeout: float = 5.0, opener=None, path: Path | None = None) -> CliSnapshot:
+def read_usage(
+    *,
+    timeout: float = 5.0,
+    opener=None,
+    path: Path | None = None,
+    cancel_event: threading.Event | None = None,
+) -> CliSnapshot:
     """Read official local credential and send bearer only to fixed Anthropic endpoint."""
     credential = path or credential_path()
     try:
         executable = discover_claude()
         if executable is None:
             return CliSnapshot("cli_not_installed", auth_status="not_checked")
-        auth = cli_auth_status(executable)
+        auth = cli_auth_status(executable, cancel_event=cancel_event)
+        if cancel_event is not None and cancel_event.is_set():
+            return CliSnapshot("not_connected", auth_status="not_checked")
         if auth != "authenticated":
             return CliSnapshot(auth, auth_status=auth)
         if not credential.is_file() or credential.stat().st_size > MAX_CREDENTIAL_BYTES:
@@ -288,7 +428,8 @@ def read_usage(*, timeout: float = 5.0, opener=None, path: Path | None = None) -
         if expiry is None:
             return CliSnapshot("quota_unavailable", auth_status=auth)
         if expiry <= datetime.now(UTC):
-            return CliSnapshot("quota_unavailable", auth_status=auth)
+            # Local session expired: never refresh or log in; the user renews via Claude Code.
+            return CliSnapshot("session_expired", auth_status=auth)
         request = urllib.request.Request(
             USAGE_URL,
             headers={

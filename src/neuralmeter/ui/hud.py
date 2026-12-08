@@ -4,14 +4,20 @@ import math
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 
-from PySide6.QtCore import QObject, QPoint, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QGuiApplication, QPainter, QTextDocument
+from PySide6.QtCore import QObject, QPoint, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import (
+    QColor,
+    QGuiApplication,
+    QLinearGradient,
+    QPainter,
+    QPen,
+    QTextDocument,
+)
 from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
-    QProgressBar,
     QPushButton,
     QScrollArea,
     QStackedWidget,
@@ -19,6 +25,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from neuralmeter.ui.hud_theme import (
+    RADIUS_CARD,
+    RADIUS_INNER,
+    TOKENS,
+    RingGauge,
+    Sparkline,
+    has_history_trend,
+    hud_stylesheet,
+    icon,
+)
 from neuralmeter.ui.settings import (
     SettingsFileError,
     clamp_opacity,
@@ -30,6 +46,8 @@ from neuralmeter.ui.view_model import format_countdown
 
 EXPANDED_MIN_WIDTH = 720
 COMPACT_MIN_WIDTH = 500
+# Floor for one provider card: ring gauge, reset text and margins must stay readable.
+CARD_MIN_WIDTH = 200
 LEAVE_DELAY_MS = 600
 
 
@@ -69,6 +87,8 @@ class UpdateBridge(QObject):
 
 
 class _QuotaRow(QWidget):
+    """Expanded quota window: title/value on top, ring gauge and reset underneath."""
+
     def __init__(self, title: str, parent=None):
         super().__init__(parent)
         self.title = QLabel(title)
@@ -77,30 +97,30 @@ class _QuotaRow(QWidget):
         self.value.setWordWrap(True)
         self.reset = QLabel("Reset desconhecido")
         self.reset.setWordWrap(True)
-        self.progress = QProgressBar()
-        self.progress.setRange(0, 100)
-        self.progress.setTextVisible(False)
+        self.reset.setStyleSheet(f"color:{TOKENS['muted']};font-size:8pt;")
+        self.progress = RingGauge(44)
         self.progress.setAccessibleName(title)
         self.track = QFrame()
-        self.track.setFixedHeight(7)
-        self.track.setStyleSheet("background:#343b46;border:1px solid #515b69;border-radius:4px;")
+        self.track.setFixedSize(44, 44)
+        self.track.setStyleSheet(
+            f"QFrame {{ border:2px dashed {TOKENS['unknown']}; border-radius:22px; }}"
+        )
         top = QHBoxLayout()
         top.setContentsMargins(0, 0, 0, 0)
         top.addWidget(self.title, 1)
         top.addWidget(self.value)
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(10)
+        body.addWidget(self.reset, 1)
+        body.addWidget(self.progress)
+        body.addWidget(self.track)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 2)
-        layout.setSpacing(3)
+        layout.setSpacing(6)
         layout.addLayout(top)
-        layout.addWidget(self.progress)
-        layout.addWidget(self.track)
-        layout.addWidget(self.reset)
-        self.setStyleSheet(
-            "QLabel { color:#d7deea; font-size:9pt; }"
-            "QProgressBar { border:0; border-radius:4px; background:#343b46; "
-            "min-height:7px; max-height:7px; }"
-            "QProgressBar::chunk { border-radius:4px; background:#8ee2bd; }"
-        )
+        layout.addLayout(body)
+        self.setStyleSheet(f"QLabel {{ color:{TOKENS['text_soft']}; font-size:9pt; }}")
 
     def update_value(
         self,
@@ -144,29 +164,20 @@ class _CompactQuotaRow(QWidget):
         self.reset = QLabel("Reset desconhecido")
         self.reset.setMinimumWidth(80)
         self.reset.setStyleSheet("color:#aeb9c8;font-size:7pt;")
-        self.progress = QProgressBar()
-        self.progress.setRange(0, 100)
-        self.progress.setTextVisible(False)
-        self.progress.setMinimumWidth(32)
-        self.progress.setMaximumWidth(120)
-        self.progress.setFixedHeight(7)
-        self.progress.setStyleSheet(
-            "QProgressBar { border:0; border-radius:4px; background:#343b46; }"
-            "QProgressBar::chunk { border-radius:4px; background:#8ee2bd; }"
-        )
+        self.progress = RingGauge(24)
         self.track = QFrame()
-        self.track.setFixedHeight(7)
-        self.track.setMinimumWidth(32)
-        self.track.setMaximumWidth(120)
-        self.track.setStyleSheet("background:#343b46;border:1px solid #515b69;border-radius:4px;")
-        self.title.setStyleSheet("color:#d7deea;font-size:8pt;")
-        self.value.setStyleSheet("color:#d7deea;font-size:8pt;")
+        self.track.setFixedSize(24, 24)
+        self.track.setStyleSheet(
+            f"QFrame {{ border:2px dashed {TOKENS['unknown']}; border-radius:12px; }}"
+        )
+        self.title.setStyleSheet(f"color:{TOKENS['text']};font-size:8pt;")
+        self.value.setStyleSheet(f"color:{TOKENS['text']};font-size:8pt;font-weight:600;")
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
         layout.addWidget(self.title, 1)
-        layout.addWidget(self.progress, 1)
-        layout.addWidget(self.track, 1)
+        layout.addWidget(self.progress)
+        layout.addWidget(self.track)
         layout.addWidget(self.value)
         layout.addWidget(self.reset)
         self.update_value(title, None, None, lambda: datetime.now(UTC))
@@ -311,6 +322,7 @@ class HudWindow(QWidget):
             self.setWindowFlag(Qt.WindowType.WindowTransparentForInput, True)
         self.setWindowOpacity(self.opacity / 100)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setStyleSheet(hud_stylesheet())
 
         self._leave_timer = QTimer(self)
         self._leave_timer.setSingleShot(True)
@@ -369,26 +381,42 @@ class HudWindow(QWidget):
         self.provider_cards = {}
         self._provider_headings = {}
         self._provider_status_labels = {}
-        for key, title, status in (
-            ("claude", "Claude Code", self.cli_status),
-            ("codex", "Codex CLI", self.codex_status),
-            ("antigravity", "Antigravity", self.antigravity_status),
+        self._sparklines: dict[str, Sparkline] = {}
+        for key, title, status, icon_name in (
+            ("claude", "Claude Code", self.cli_status, "claude"),
+            ("codex", "Codex CLI", self.codex_status, "codex"),
+            ("antigravity", "Antigravity", self.antigravity_status, "antigravity"),
         ):
             card = QFrame()
             card.setObjectName("providerCard")
             card.setStyleSheet(
-                "QFrame#providerCard { background:#1d242e; border:1px solid #414b59; "
-                "border-radius:12px; }"
+                f"QFrame#providerCard {{ background:{TOKENS['card_inner']};"
+                f" border:1px solid {TOKENS['card_border']}; border-radius:{RADIUS_INNER}px; }}"
             )
             card_layout = QVBoxLayout(card)
             card_layout.setContentsMargins(12, 10, 12, 10)
             card_layout.setSpacing(7)
+            head = QHBoxLayout()
+            head.setContentsMargins(0, 0, 0, 0)
+            badge = QLabel()
+            badge.setPixmap(icon(icon_name, TOKENS["accent"], 18).pixmap(18, 18))
+            badge.setStyleSheet("border:0;")
             heading = QLabel(title)
-            heading.setStyleSheet("color:#f2f5fa;font-size:11pt;font-weight:650;border:0;")
-            card_layout.addWidget(heading)
-            status.setStyleSheet("color:#bdc7d3;font-size:8pt;border:0;")
+            heading.setStyleSheet(
+                f"color:{TOKENS['text']};font-size:11pt;font-weight:650;border:0;"
+            )
+            head.addWidget(badge)
+            head.addWidget(heading, 1)
+            card_layout.addLayout(head)
+            status.setStyleSheet(f"color:{TOKENS['muted']};font-size:8pt;border:0;")
             status.setObjectName(f"{key}Status")
             card_layout.addWidget(status)
+            if key in {"claude", "codex"}:
+                spark = Sparkline()
+                spark.setVisible(False)
+                spark.setObjectName(f"{key}Sparkline")
+                self._sparklines[key] = spark
+                card_layout.addWidget(spark)
             quota_scroll = QScrollArea()
             quota_scroll.setObjectName(f"{key}QuotaScroll")
             quota_scroll.setWidgetResizable(True)
@@ -542,7 +570,7 @@ class HudWindow(QWidget):
                 minimum,
                 content_width + margins.left() + margins.right() + 40,
             )
-        return minimum
+        return max(minimum, CARD_MIN_WIDTH)
 
     def _place_expanded_cards(self, columns: int) -> None:
         while self._expanded_card_grid.count():
@@ -589,11 +617,22 @@ class HudWindow(QWidget):
         self._apply_mode()
 
     def paintEvent(self, event) -> None:  # noqa: N802
+        """Translucent dark card: vertical gradient, rounded corners, hairline border."""
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        gradient = QLinearGradient(0, 0, 0, self.height())
+        top = QColor(TOKENS["card_top"])
+        bottom = QColor(TOKENS["card_bottom"])
+        gradient.setColorAt(0, QColor(top.red(), top.green(), top.blue(), 236))
+        gradient.setColorAt(1, QColor(bottom.red(), bottom.green(), bottom.blue(), 240))
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(24, 24, 28, 235))
-        painter.drawRoundedRect(self.rect(), 12, 12)
+        painter.setBrush(gradient)
+        painter.drawRoundedRect(rect, RADIUS_CARD, RADIUS_CARD)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QColor(255, 255, 255, 22), 1))
+        painter.drawRoundedRect(rect, RADIUS_CARD, RADIUS_CARD)
+        painter.end()
 
     def set_connections_callback(self, callback: Callable[[], None]) -> None:
         self._manage_callback = callback
@@ -667,11 +706,27 @@ class HudWindow(QWidget):
         count = sum(self._source_has_data.values())
         self.status_label.setText(f"{count} de 3 IAs conectadas")
 
+    def _set_sparkline(self, key: str, history: object) -> None:
+        """7-day token trend only when local history is authorised and has evidence."""
+        spark = self._sparklines.get(key)
+        if spark is None:
+            return
+        values = history.get("daily_tokens") if isinstance(history, dict) else None
+        visible = (
+            isinstance(history, dict)
+            and history.get("consent") is True
+            and has_history_trend(values)
+        )
+        spark.setValues(values if visible else [])
+        spark.setVisible(bool(visible))
+        spark.setToolTip("Tokens locais · últimos 7 dias" if visible else "")
+
     def set_cli_status(self, data: dict) -> None:
         self._payloads["claude"] = dict(data)
         status = str(data.get("status", "unknown"))
         auth_status = data.get("auth_status", "unknown")
         history = data.get("history")
+        self._set_sparkline("claude", history)
         summary_status = (
             status
             if status in {"available", "connected", "ok"}
@@ -689,6 +744,7 @@ class HudWindow(QWidget):
             "unsupported_auth": "Autenticação incompatível",
             "request_failed": "Consulta indisponível",
             "quota_unavailable": "Quota indisponível",
+            "session_expired": "Sessão expirada; renove no Claude Code",
             "rate_limited": "Limite temporário",
             "cli_not_installed": "Fonte local não detectada",
             "disconnected": "Desconectado",
@@ -762,6 +818,7 @@ class HudWindow(QWidget):
         self._codex_observed_at = data.get("observed_at")
         status = str(data.get("status", "unknown"))
         history = data.get("history")
+        self._set_sparkline("codex", history)
         summary_status = (
             status
             if status in {"available", "connected", "ok"}
@@ -779,6 +836,7 @@ class HudWindow(QWidget):
             "timeout": "Sem resposta",
             "rate_limited": "Limite temporário",
             "quota_unavailable": "Quota indisponível",
+            "session_expired": "Sessão expirada; renove no Claude Code",
             "request_failed": "Consulta indisponível",
             "unsupported_auth": "Autenticação incompatível",
         }

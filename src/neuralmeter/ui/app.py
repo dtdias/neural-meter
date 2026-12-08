@@ -54,6 +54,27 @@ def _parse_snapshot_datetime(value) -> datetime | None:
     return parsed if parsed.tzinfo is not None else None
 
 
+_TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
+
+
+def _daily_tokens(series: object) -> list[int | None]:
+    """Last seven local days from the sanitized series; a day without counters stays None."""
+    if not isinstance(series, dict) or not isinstance(series.get("days"), list):
+        return []
+    values: list[int | None] = []
+    for day in series["days"][-7:]:
+        total: int | None = None
+        for model in day.get("models", []) if isinstance(day, dict) else []:
+            if not isinstance(model, dict):
+                continue
+            for field in _TOKEN_FIELDS:
+                value = model.get(field)
+                if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                    total = (total or 0) + value
+        values.append(total)
+    return values
+
+
 def _history_hud_payload(source: dict) -> dict:
     totals = source.get("totals") if isinstance(source.get("totals"), dict) else {}
     return {
@@ -64,6 +85,7 @@ def _history_hud_payload(source: dict) -> dict:
             "output_tokens": totals.get("output_tokens"),
         },
         "coverage_partial": bool(source.get("coverage_partial")),
+        "daily_tokens": _daily_tokens(source.get("series")),
     }
 
 

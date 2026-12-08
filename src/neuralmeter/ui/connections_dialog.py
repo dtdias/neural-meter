@@ -610,6 +610,7 @@ class ConnectionsDialog(QDialog):
             "cli_not_installed": "CLI não detectado",
             "available": "consulta recebida; valores ausentes permanecem desconhecidos",
             "quota_unavailable": "indisponível; sessão autenticada não prova quota disponível",
+            "session_expired": "sessão expirada; abra o Claude Code para renovar",
             "request_failed": "consulta falhou; quota desconhecida",
             "rate_limited": "consulta limitada; aguarde nova tentativa",
             "quota_supported": "CLI compatível; consulta após ação explícita",
@@ -815,6 +816,7 @@ class ConnectionsDialog(QDialog):
         confirmed_installed = {
             "available",
             "quota_unavailable",
+            "session_expired",
             "request_failed",
             "rate_limited",
             "identity_changed",
