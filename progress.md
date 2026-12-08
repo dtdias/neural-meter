@@ -1,5 +1,24 @@
 # Progresso - NeuralMeter v1.0
 
+## Etapa RELEASE-0.4.0 — PUBLICADA — 2026-12-08
+- Commit da release: `de9bb73` (`chore(release): prepara v0.4.0 com diagnóstico de startup`), branch `chore/release-0.4.0` (apagada local e remota após merge).
+- PR #42 `chore/release-0.4.0` → `dev`: merge commit `c747311`.
+- PR #43 `dev` → `main`: merge commit `05cf3d5`. Check `windows` pass (3m9s). Título corrigido depois do merge para `chore(release): NeuralMeter v0.4.0 (dev → main)` (a primeira escrita saiu sem o título certo, depois corrigido via Python/`gh pr edit`; verificado por codepoints).
+- Tag anotada `v0.4.0` em `05cf3d5`, pushed.
+- GitHub Release: https://github.com/dtdias/neural-meter/releases/tag/v0.4.0 (`latest`, não prerelease, alvo `main`, título `NeuralMeter 0.4.0`). Assets: `NeuralMeter-Setup-0.4.0.exe`, `NeuralMeter.exe`, `SHA256SUMS.txt`.
+- Hashes verificados pós-download (pasta `L-download-verify`): `NeuralMeter.exe` `55fc3038d168ef1821e492a6c80cf49c6cff94d71fddb82892e88734f6196c49`; `NeuralMeter-Setup-0.4.0.exe` `46320475759f8e769bc9d04ca3c3ea6f5e9dea0c3a794c0aa7f6a58083686553`; `SHA256SUMS.txt` idêntico ao local. Digests da API batem.
+- Árvore do merge vs. release: `git diff --stat de9bb73 05cf3d5 -- src scripts packaging pyproject.toml uv.lock` vazio.
+- Falha de startup do smoke: 1 falha em 113 execuções pós-correção do harness. Conta por exe: `b0cb…9005` 33 (smoke3x 3 com 1 falha; repro 15 + 15 sem falha); `0b60…27d7` 20; `339952…c71` 30; `55fc…c49c` 30. Não reproduzida; causa não isolada. Duas falhas de harness anteriores à correção de `perf_check` ficam fora da taxa.
+- Ressalvas do supervisor mantidas: `sanitize` com início do traceback (→ 0.4.1), faulthandler local sem sanitize, ramo `OSError` sem log, HUD nativo e instalação real não provados, manifesto E2E novo `4ccf3617…9d24`.
+
+## Etapa DOCS-RELEASE-NOTES-DIR — notas de release movidas para `docs/release-notes/` — 2026-12-08 — APROVADO pelo supervisor e entregue em `dev`
+- Veredito do supervisor: **APROVADO**. Entrega: commit `docs: move release notes para docs/release-notes` em `docs/release-notes-dir`, PR → `dev` com merge commit, branch local e remota apagadas. `main` não autorizado nesta etapa.
+- Gates: pytest `846 passed, 2 deselected`; ruff check/format ok; diff-check exit 0; graphify exit 0.
+- Branch `docs/release-notes-dir` a partir de `dev` `c747311`.
+- `git mv` das cinco notas da raiz para `docs/release-notes/` (renomes 100%, sem mudança de conteúdo): `RELEASE_NOTES_0.2.0.md`, `0.2.1`, `0.2.2`, `0.3.0`, `0.4.0`.
+- `tests/test_release_metadata.py`: caminho da nota 0.4.0 atualizado; novo teste `test_release_notes_live_in_docs_not_root` (nenhuma nota na raiz; todas as cinco em `docs/release-notes/`).
+- Referências: busca case-insensitive `release[_ -]?notes` em README, AGENTS, workflows e scripts: sem caminho citado. `progress.md` mantém o histórico (não reescrito).
+
 ## Etapa RELEASE-0.4.0 — investigação run 3 e diagnóstico de startup (sem commit) — 2026-12-08
 - Falha única: smoke run 3 (exe `b0cb…9005`) saiu com exit 1 antes do Qt-ready; stdout/stderr 0 bytes; `owned_tree_stopped: true`. Não reproduzida: 15 runs sem intervalo + 15 com 5 s no exe `b0cb…9005` (30/30), 20/20 no exe instrumentado `0b60…27d7`, 30/30 no exe `339952…c71`. Taxa: 1 falha em 113 execuções pós-correção do harness (33 do exe `b0cb…9005` = smoke3x 3 runs com 1 falha + 15 + 15 sem falha; 20 do `0b60…27d7`; 30 do `339952…c71`; 30 do `55fc…c49c`). Conta anterior "1/51" estava errada e foi substituída. Duas falhas de harness em `smoke-evidence` e `smoke-evidence-2` são anteriores à correção de `perf_check` e ficam fora da taxa. Causa não isolada.
 - Hipóteses ranqueadas (sem prova): (1) exceção Python antes do Qt-ready engolida por `console=False` (`packaging/neuralmeter.spec:71`; pontos: `ui/app.py` `_run_shared_app`, `__main__.py` `_main`); (2) extração onefile `_MEI*` ou bloqueio do bootloader por antivírus; (3) corrida em `ui/settings.py:194-199` (`os.replace`) ou SQLite WAL (`db.py:489-490`), improvável com scratch isolado; (4) single-instance descartado (não há lock no produto).

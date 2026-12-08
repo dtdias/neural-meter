@@ -78,8 +78,19 @@ def test_release_metadata_versions_match_source_and_lock() -> None:
     assert editable["version"] == version
 
 
+RELEASE_NOTES_DIR = ROOT / "docs" / "release-notes"
+
+
+def test_release_notes_live_in_docs_not_root() -> None:
+    assert not list(ROOT.glob("RELEASE_NOTES_*.md")), (
+        "release notes must live in docs/release-notes/"
+    )
+    for version in ("0.2.0", "0.2.1", "0.2.2", "0.3.0", "0.4.0"):
+        assert (RELEASE_NOTES_DIR / f"RELEASE_NOTES_{version}.md").is_file(), version
+
+
 def test_release_notes_0_4_0_are_functional_and_complete() -> None:
-    notes = (ROOT / "RELEASE_NOTES_0.4.0.md").read_text(encoding="utf-8")
+    notes = (RELEASE_NOTES_DIR / "RELEASE_NOTES_0.4.0.md").read_text(encoding="utf-8")
 
     assert notes.startswith("# NeuralMeter 0.4.0")
     for required in (
