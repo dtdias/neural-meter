@@ -3,6 +3,12 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/dtdias/neural-meter/releases/download/v0.4.0/NeuralMeter-Setup-0.4.0.exe"><img alt="Baixar NeuralMeter 0.4.0 para Windows" src="https://img.shields.io/badge/Baixar%20NeuralMeter%200.4.0%20para%20Windows-0078D4?style=for-the-badge&logo=windows&logoColor=white"></a>
+</p>
+
+<p align="center"><sub>Instalador por usuário · Windows 11 x64 · NeuralMeter-Setup-0.4.0.exe (≈48 MiB) · portátil: <a href="https://github.com/dtdias/neural-meter/releases/download/v0.4.0/NeuralMeter.exe">NeuralMeter.exe</a> · <a href="https://github.com/dtdias/neural-meter/releases/latest">outras opções e SHA-256</a></sub></p>
+
+<p align="center">
   <a href="https://github.com/dtdias/neural-meter/releases/latest"><img alt="Última release" src="https://img.shields.io/github/v/release/dtdias/neural-meter?label=release&color=22c55e"></a>
   <a href="https://github.com/dtdias/neural-meter/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/dtdias/neural-meter/total?color=38bdf8"></a>
   <a href="LICENSE"><img alt="Licença MIT" src="https://img.shields.io/badge/licen%C3%A7a-MIT-3b82f6"></a>
@@ -13,7 +19,7 @@
 <p align="center"><b>Português</b> · <a href="README.en.md">English</a></p>
 
 <p align="center">
-  <a href="https://github.com/dtdias/neural-meter/releases/latest"><b>Download</b></a> ·
+  <a href="https://github.com/dtdias/neural-meter/releases/download/v0.4.0/NeuralMeter-Setup-0.4.0.exe"><b>Download</b></a> ·
   <a href="#recursos">Recursos</a> ·
   <a href="#privacidade">Privacidade</a> ·
   <a href="#desenvolvimento">Desenvolvimento</a>
@@ -48,7 +54,7 @@ Acompanhe o uso e as quotas do **Claude Code**, do **Codex CLI** e do **Antigrav
 
 Baixe os arquivos na [página da última release](https://github.com/dtdias/neural-meter/releases/latest):
 
-- **`NeuralMeter-Setup-0.4.0.exe`**: instalador por usuário, sem administrador, em `%LOCALAPPDATA%\Programs\NeuralMeter`. O atalho na área de trabalho e a inicialização com o Windows são opcionais e vêm desmarcados.
+- **[`NeuralMeter-Setup-0.4.0.exe`](https://github.com/dtdias/neural-meter/releases/download/v0.4.0/NeuralMeter-Setup-0.4.0.exe)**: instalador por usuário, sem administrador, em `%LOCALAPPDATA%\Programs\NeuralMeter`. O atalho na área de trabalho e a inicialização com o Windows são opcionais e vêm desmarcados.
 - **`NeuralMeter.exe`**: executável portátil, sem instalação.
 
 Confira a integridade com o SHA-256 publicado nas [notas da release](docs/release-notes/RELEASE_NOTES_0.4.0.md#verificação-de-integridade):

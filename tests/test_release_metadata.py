@@ -9,6 +9,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from neuralmeter import __version__
+
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ROOT / ".github" / "workflows" / "windows-artifacts.yml"
 ISCC_PROBE_ENV = "NM_ISCC_PROBE_PATH"
@@ -79,6 +81,18 @@ def test_release_metadata_versions_match_source_and_lock() -> None:
 
 
 RELEASE_NOTES_DIR = ROOT / "docs" / "release-notes"
+
+
+def test_readme_direct_download_link_matches_package_version() -> None:
+    # Direct installer link must follow neuralmeter.__version__: bumping the version fails this
+    # test until both READMEs point at the new release asset.
+    url = (
+        "https://github.com/dtdias/neural-meter/releases/download/"
+        f"v{__version__}/NeuralMeter-Setup-{__version__}.exe"
+    )
+    for name in ("README.md", "README.en.md"):
+        text = (ROOT / name).read_text(encoding="utf-8")
+        assert url in text, (name, url)
 
 
 def test_release_notes_live_in_docs_not_root() -> None:

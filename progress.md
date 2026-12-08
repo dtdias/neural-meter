@@ -1,5 +1,11 @@
 # Progresso - NeuralMeter v1.0
 
+## Etapa DOCS-DOWNLOAD-BUTTON — botão de download direto no README — 2026-12-08 (Fase 1, sem commit, branch `docs/download-button` de `dev` `c835c4c`)
+- README.md e README.en.md: botão `for-the-badge` (Windows) logo abaixo do hero, apontando para `releases/download/v0.4.0/NeuralMeter-Setup-0.4.0.exe`; linha pequena com instalador por usuário, Windows 11 x64, tamanho ≈48 MiB, portátil `NeuralMeter.exe` e link para outras opções/SHA-256 (`releases/latest`). Links "Download" dos atalhos e bullet do instalador na seção Instalação apontam para o mesmo instalador.
+- Verificação do asset: `gh release view v0.4.0` lista `NeuralMeter-Setup-0.4.0.exe` (50 657 949 bytes, `uploaded`, release não draft e não prerelease). HTTP: `releases/download/v0.4.0/NeuralMeter-Setup-0.4.0.exe` responde 302 para o storage e depois 200 (`Content-Length 50657949`, `Content-Disposition: attachment; filename=NeuralMeter-Setup-0.4.0.exe`).
+- Teste novo `tests/test_release_metadata.py::test_readme_direct_download_link_matches_package_version`: a URL direta é montada a partir de `neuralmeter.__version__`; ao subir a versão, o teste falha até o README apontar para o novo asset.
+- Release publicada não alterada; nenhum asset adicionado.
+
 ## Etapa RELEASE-0.4.0 — PUBLICADA — 2026-12-08
 - Commit da release: `de9bb73` (`chore(release): prepara v0.4.0 com diagnóstico de startup`), branch `chore/release-0.4.0` (apagada local e remota após merge).
 - PR #42 `chore/release-0.4.0` → `dev`: merge commit `c747311`.
