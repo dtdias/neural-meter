@@ -436,6 +436,10 @@ def run_smoke(
             result["ownership_status"] = "not_started"
         if port is not None:
             result["port_closed"] = _port_is_closed(port)
+        if scratch is not None and (scratch / "data" / "startup-error.log").is_file():
+            # Local startup diagnostics (no console in the windowed exe): keep them as evidence.
+            shutil.copy2(scratch / "data" / "startup-error.log", evidence_dir / "startup-error.log")
+            result["startup_error_log"] = str(evidence_dir / "startup-error.log")
         if scratch is not None:
             if launcher is None or (
                 ownership_unknown is None and result.get("owned_tree_stopped") is True

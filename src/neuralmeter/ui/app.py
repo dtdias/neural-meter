@@ -11,6 +11,7 @@ from pathlib import Path
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
+from neuralmeter import startup_log
 from neuralmeter.antigravity import (
     AntigravitySnapshot,
     antigravity_endpoint_identity,
@@ -667,6 +668,7 @@ def _run_shared_app(argv: list[str] | None, service, dashboard) -> int:
     def on_click_through_changed(value: bool) -> None:
         update_settings({"click_through": bool(value)})
 
+    startup_log.set_phase("hud_build")
     hud = HudWindow(
         on_moved=on_moved,
         compact=bool(settings.get("compact")),
@@ -710,6 +712,7 @@ def _run_shared_app(argv: list[str] | None, service, dashboard) -> int:
         "claude_history": settings.get("claude_cli_usage_enabled") is True,
         "codex_history": settings.get("codex_cli_usage_enabled") is True,
     }
+    startup_log.set_phase("dialogs_build")
     connections_dialog = ConnectionsDialog(
         enabled_sources,
         toggle_source,
@@ -841,11 +844,13 @@ def _run_shared_app(argv: list[str] | None, service, dashboard) -> int:
         on_quota_visibility_changed=on_quota_visibility_changed,
         on_open_dashboard=open_dashboard if dashboard is not None else None,
     )
+    startup_log.set_phase("tray_show")
     if tray_ok:
         tray.show()
     hud.opacity_changed.connect(on_opacity_changed)
     hud.click_through_changed.connect(on_click_through_changed)
     hud.apply_saved_position(settings.get("hud_pos"))
+    startup_log.set_phase("hud_show")
     hud.show()
     signal.signal(signal.SIGINT, lambda *_: quit_app())
 
@@ -868,6 +873,7 @@ def _run_shared_app(argv: list[str] | None, service, dashboard) -> int:
 
     if os.environ.get("NEURALMETER_PERF_READY_FILE"):
         QTimer.singleShot(0, signal_perf_ready)
+    startup_log.set_phase("event_loop")
     try:
         return app.exec()
     finally:
