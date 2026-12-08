@@ -1292,6 +1292,16 @@ def _series_layout_gate(browser, origin: str, report: dict) -> None:
                         "zoom => { document.documentElement.style.zoom = String(zoom); }", zoom
                     )
                     page.locator("#chart-daily svg").first.wait_for(timeout=6000)
+                    # Accessibility: each chart host is a named figure whose data table is in the
+                    # accessibility tree, and the drawing itself is hidden from assistive tech.
+                    for chart_id in ("chart-daily", "chart-donut", "chart-hourly", "chart-mix"):
+                        host = page.locator(f"#{chart_id}")
+                        assert host.get_attribute("role") == "figure", chart_id
+                        assert host.get_attribute("aria-label"), chart_id
+                        assert host.get_by_role("table").count() == 1, (chart_id, theme, zoom)
+                        assert host.locator("svg").first.get_attribute("aria-hidden") == "true", (
+                            chart_id
+                        )
                     measured = page.evaluate(_SCROLL_OVERFLOW_JS)
                     dpr = page.evaluate("devicePixelRatio")
                     document_overflow = max(

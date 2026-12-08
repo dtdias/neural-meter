@@ -99,8 +99,11 @@ function clear(host) {
 }
 
 function summary(host, label) {
-  host.setAttribute("role", "img");
+  // The host is a figure (not role=img) so the data table inside stays in the accessibility tree.
+  host.setAttribute("role", "figure");
   host.setAttribute("aria-label", label);
+  // The drawing is decorative for assistive tech; the sr-only table carries the data.
+  for (const svg of host.querySelectorAll("svg")) svg.setAttribute("aria-hidden", "true");
 }
 
 function appendTable(host, caption, header, rows) {

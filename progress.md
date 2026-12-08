@@ -1,5 +1,27 @@
 # Progresso - NeuralMeter v1.0
 
+## Etapa RELEASE-0.4.1 — correções pós-0.4.0 — 2026-12-08 (Fase 1, sem commit, branch `fix/release-0.4.1` de `dev` `6467689`)
+- Entrega A: PR #46 (`docs: botão de download direto para o instalador`) mergeado em `dev` (merge `6467689`).
+- `startup_log.sanitize`: guarda início (500) e fim (1500) com marcador de corte; a linha da exceção sobrevive a traceback longo. Testes `test_deep_traceback_keeps_head_and_exception_line`.
+- `__main__`: ramo `OSError` do serviço local grava o motivo via `_record_startup_failure` (fallback `%TEMP%\neuralmeter-startup` se o diretório de dados falhar); exit code 2 mantido. Testes de ramo e fallback.
+- faulthandler: comentário documenta que saída nativa não passa por sanitize (só local). Sem mudança de comportamento.
+- ARIA: host do gráfico `role="figure"` com `aria-label`; SVG `aria-hidden="true"`; tabela `sr-only` acessível como filha. E2E asserta, para os 4 gráficos e 18 combinações, figure + tabela na árvore de acessibilidade + SVG oculto. Ressalva ARIA da 0.4.0 resolvida.
+- Bump para 0.4.1 (`pyproject.toml`, `__init__.py`, `uv.lock`). README pt/en em 0.4.1; teste `test_readme_download_links_match_package_version` checa URLs, label e tamanho.
+- Notas `docs/release-notes/RELEASE_NOTES_0.4.1.md` (sem seção de ressalvas, sem termos de pré-lançamento).
+- Build: `build_exe --smoke` exit 0; `build_installer --skip-exe` exit 0. `NeuralMeter.exe` `02b4d2a2742fc97b81e3f475b8949608ae045d1b3196e8cc36f2104e3919cc35` (49 171 667 bytes); `NeuralMeter-Setup-0.4.1.exe` `c09a599be6e963ca9c33150c6e7cd94493c787531dd8bf1524c47a665072f9e3` (50 658 933 bytes).
+- Smoke 30× seguidas no exe: 30 passed, 0 failed; nenhum `startup-error.log` nas evidências.
+- Gates: pytest `851 passed, 2 deselected`; perf marker `2 passed`; ruff check/format ok; diff-check exit 0; E2E PASS (`assertions=25`, `navigation_abort_candidates=0`; manifesto `db8ab4db…ca59`); perf_web_check e perf_check `fails: []`.
+- Metadados do E2E: esta entrada foi escrita após a execução do E2E (só documentação).
+- Veredito do supervisor: **APROVADO COM RESSALVAS** para `fix/release-0.4.1`. Usuário autorizou publicar (PR dev→main, tag `v0.4.1`, Release).
+- Ajuste de texto nas notas: "No rastro de erro do Python, a pasta do perfil e o nome da conta do Windows são substituídos antes de gravar." Teste de metadados 17/17; diff-check exit 0.
+- Ressalvas para 0.4.2 (não bloqueiam 0.4.1):
+  - Barras e fatias com `tabindex` dentro de SVG `aria-hidden`: foco em elemento oculto. Corrigir com `aria-hidden-focus` ou removendo o foco dos elementos decorativos.
+  - Legenda do donut repete a tabela de dados (duplicação para leitor de tela).
+  - `role`/`aria-label` do host persistem no estado vazio (sem dados).
+  - Porta ocupada (`OSError` de bind do Dashboard) não grava `startup-error.log`.
+  - faulthandler nativo não passa por `sanitize` (saída local; documentado no código).
+  - Leitor de tela real não testado; a verificação é pela árvore de acessibilidade do Playwright.
+
 ## Etapa DOCS-DOWNLOAD-BUTTON — botão de download direto no README — 2026-12-08 (Fase 1, sem commit, branch `docs/download-button` de `dev` `c835c4c`)
 - README.md e README.en.md: botão `for-the-badge` (Windows) logo abaixo do hero, apontando para `releases/download/v0.4.0/NeuralMeter-Setup-0.4.0.exe`; linha pequena com instalador por usuário, Windows 11 x64, tamanho ≈48 MiB, portátil `NeuralMeter.exe` e link para outras opções/SHA-256 (`releases/latest`). Links "Download" dos atalhos e bullet do instalador na seção Instalação apontam para o mesmo instalador.
 - Verificação do asset: `gh release view v0.4.0` lista `NeuralMeter-Setup-0.4.0.exe` (50 657 949 bytes, `uploaded`, release não draft e não prerelease). HTTP: `releases/download/v0.4.0/NeuralMeter-Setup-0.4.0.exe` responde 302 para o storage e depois 200 (`Content-Length 50657949`, `Content-Disposition: attachment; filename=NeuralMeter-Setup-0.4.0.exe`).
