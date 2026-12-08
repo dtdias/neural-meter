@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import importlib.metadata
 import json
 import os
 import queue
@@ -11,6 +12,7 @@ import re
 import secrets
 import subprocess
 import threading
+import time
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from datetime import UTC, datetime
@@ -54,52 +56,183 @@ class CodexRpcError(ValueError):
         self.retry_after = retry_after
 
 
-def discover_codex() -> tuple[str, str | None] | None:
-    """Resolve trusted npm vendor or explicit absolute PATH entries; never implicit cwd."""
-    app_data = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
-    package = app_data / "npm" / "node_modules" / "@openai" / "codex"
-    native = (
-        package
-        / "node_modules"
-        / "@openai"
-        / "codex-win32-x64"
-        / "vendor"
-        / "x86_64-pc-windows-msvc"
-        / "bin"
-        / "codex.exe"
+_SHIM_NAMES = ("codex.cmd", "codex.ps1", "codex")
+_DISCOVERY_POSITIVE_TTL = 300.0
+_DISCOVERY_NEGATIVE_TTL = 30.0
+_discovery_cache: dict[tuple, tuple[float, tuple[str, str | None] | None, tuple]] = {}
+_discovery_lock = threading.Lock()
+
+
+def _windows_arch() -> str | None:
+    """Return 'x64' or 'arm64' for npm optional platform package selection, else None."""
+    raw = (
+        os.environ.get("PROCESSOR_ARCHITEW6432") or os.environ.get("PROCESSOR_ARCHITECTURE") or ""
+    ).upper()
+    if raw in {"ARM64"}:
+        return "arm64"
+    if raw in {"AMD64", "X86_64", "X64"}:
+        return "x64"
+    return None
+
+
+_TRIPLES = {"x64": "x86_64-pc-windows-msvc", "arm64": "aarch64-pc-windows-msvc"}
+
+
+def _trusted_path_dirs() -> list[Path]:
+    """Absolute PATH directories only; empty, relative, '.' and cwd aliases are ignored."""
+    directories: list[Path] = []
+    for raw_entry in os.environ.get("PATH", "").split(os.pathsep):
+        entry = raw_entry.strip()
+        if len(entry) >= 2 and entry[0] == entry[-1] == '"':
+            entry = entry[1:-1].strip()
+        if not entry or entry in {".", ".."}:
+            continue
+        directory = Path(entry).expanduser()
+        if directory.is_absolute():
+            directories.append(directory)
+    return directories
+
+
+def _explicit_path_executable(name: str, directories: list[Path]) -> Path | None:
+    for directory in directories:
+        try:
+            candidate = (directory / name).resolve(strict=True)
+            if candidate.is_file() and candidate.suffix.lower() == ".exe":
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def _native_vendor(prefix: Path, arch: str | None) -> Path | None:
+    """Vendor binary of @openai/codex npm prefix; checks hoisted and nested platform layouts."""
+    if arch is None:
+        return None
+    triple = _TRIPLES[arch]
+    platform_pkg = f"codex-win32-{arch}"
+    scope = prefix / "node_modules" / "@openai"
+    roots = (
+        scope / "codex" / "node_modules" / "@openai" / platform_pkg,
+        scope / platform_pkg,
     )
-
-    # Exact npm vendor hierarchy is trusted independently of current directory.
-    if native.is_absolute() and native.is_file():
-        return str(native.resolve()), None
-
-    def explicit_path_executable(name: str) -> Path | None:
-        """Trust only explicit absolute PATH directories; never resolve cwd aliases."""
-        for raw_entry in os.environ.get("PATH", "").split(os.pathsep):
-            entry = raw_entry.strip()
-            if len(entry) >= 2 and entry[0] == entry[-1] == '"':
-                entry = entry[1:-1].strip()
-            if not entry or entry in {".", ".."}:
-                continue
-            directory = Path(entry).expanduser()
-            if not directory.is_absolute():
-                continue
+    # Layouts seen across npm releases: vendor/<triple>/codex/codex.exe and .../bin/codex.exe.
+    for root in roots:
+        for relative in (f"vendor/{triple}/codex/codex.exe", f"vendor/{triple}/bin/codex.exe"):
+            candidate = root / relative
             try:
-                candidate = (directory / name).resolve(strict=True)
-                if candidate.is_file() and candidate.suffix.lower() == ".exe":
-                    return candidate
+                if candidate.is_file():
+                    return candidate.resolve()
             except OSError:
                 continue
-        return None
+    return None
 
-    path_native = explicit_path_executable("codex.exe")
+
+def _shim_prefixes(directories: list[Path]) -> list[Path]:
+    """npm global shims (codex.cmd/.ps1) live beside their prefix's node_modules."""
+    prefixes: list[Path] = []
+    for directory in directories:
+        try:
+            if any((directory / name).is_file() for name in _SHIM_NAMES):
+                prefixes.append(directory)
+        except OSError:
+            continue
+    return prefixes
+
+
+def _discover_uncached(directories: list[Path], arch: str | None) -> tuple[str, str | None] | None:
+    appdata = os.environ.get("APPDATA")
+    localappdata = os.environ.get("LOCALAPPDATA")
+    prefixes: list[Path] = []
+    if appdata:
+        prefixes.append(Path(appdata) / "npm")
+    if localappdata:
+        prefixes.append(Path(localappdata) / "pnpm")
+    prefixes.extend(_shim_prefixes(directories))
+    seen: set[str] = set()
+    unique: list[Path] = []
+    for prefix in prefixes:
+        if not prefix.is_absolute():
+            continue
+        key = os.path.normcase(str(prefix))
+        if key not in seen:
+            seen.add(key)
+            unique.append(prefix)
+
+    # 1. Native vendor under a known npm/pnpm prefix or a shim-derived prefix.
+    for prefix in unique:
+        native = _native_vendor(prefix, arch)
+        if native is not None:
+            return str(native), None
+    # 2. Explicit codex.exe on absolute PATH directories.
+    path_native = _explicit_path_executable("codex.exe", directories)
     if path_native is not None:
         return str(path_native), None
-    script = package / "bin" / "codex.js"
-    node = explicit_path_executable("node.exe")
-    if script.is_absolute() and script.is_file() and node is not None:
-        return str(node), str(script.resolve())
+    # 3. node.exe + bin/codex.js of the npm package (PATH node, or node beside the prefix).
+    for prefix in unique:
+        script = prefix / "node_modules" / "@openai" / "codex" / "bin" / "codex.js"
+        if not script.is_file():
+            continue
+        node = _explicit_path_executable("node.exe", directories)
+        if node is None and (prefix / "node.exe").is_file():
+            node = (prefix / "node.exe").resolve()
+        if node is not None:
+            return str(node), str(script.resolve())
     return None
+
+
+def _discovery_fingerprint(found: tuple[str, str | None] | None) -> tuple:
+    paths = [p for p in (found or ()) if p]
+    stamps = []
+    for value in paths:
+        try:
+            stamps.append(Path(value).stat().st_mtime_ns)
+        except OSError:
+            stamps.append(None)
+    return tuple(stamps)
+
+
+def discover_codex() -> tuple[str, str | None] | None:
+    """Resolve Codex CLI on Windows without executing any shim.
+
+    Order: npm/pnpm native vendor (x64 or arm64) under known prefixes or prefixes derived
+    from absolute PATH shims (codex.cmd/.ps1), explicit codex.exe on absolute PATH, then
+    node.exe + bin/codex.js. Results are cached per environment; positive hits are
+    revalidated by mtime and negative hits expire after a short TTL.
+    """
+    directories = _trusted_path_dirs()
+    arch = _windows_arch()
+    key = (
+        os.environ.get("APPDATA", ""),
+        os.environ.get("LOCALAPPDATA", ""),
+        os.environ.get("PATH", ""),
+        arch,
+    )
+    now = time.monotonic()
+    with _discovery_lock:
+        cached = _discovery_cache.get(key)
+    if cached is not None:
+        stored_at, found, stamps = cached
+        ttl = _DISCOVERY_POSITIVE_TTL if found is not None else _DISCOVERY_NEGATIVE_TTL
+        if now - stored_at < ttl and _discovery_fingerprint(found) == stamps:
+            return found
+    found = _discover_uncached(directories, arch)
+    with _discovery_lock:
+        _discovery_cache[key] = (now, found, _discovery_fingerprint(found))
+        if len(_discovery_cache) > 16:
+            _discovery_cache.pop(next(iter(_discovery_cache)))
+    return found
+
+
+def clear_discovery_cache() -> None:
+    with _discovery_lock:
+        _discovery_cache.clear()
+
+
+def _client_version() -> str:
+    try:
+        return importlib.metadata.version("neuralmeter")
+    except importlib.metadata.PackageNotFoundError:
+        return "0.0.0"
 
 
 def codex_auth_metadata_identity() -> str | None:
@@ -283,8 +416,6 @@ def _request(
     )
     proc.stdin.flush()
     # Queue timeout is bounded, even if child never answers.
-    import time
-
     until = time.monotonic() + timeout
     if request_id in reader.pending:
         return reader.pending.pop(request_id).get("result")
@@ -391,7 +522,11 @@ def read_codex_quota(
             1,
             "initialize",
             {
-                "clientInfo": {"name": "neuralmeter", "title": "NeuralMeter", "version": "0.2.1"},
+                "clientInfo": {
+                    "name": "neuralmeter",
+                    "title": "NeuralMeter",
+                    "version": _client_version(),
+                },
                 "capabilities": {},
             },
             timeout,

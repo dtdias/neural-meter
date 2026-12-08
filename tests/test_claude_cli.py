@@ -60,7 +60,7 @@ def test_claude_raw_quota_json_preserves_exact_percent_range(
         encoding="utf-8",
     )
     monkeypatch.setattr("neuralmeter.claude_cli.discover_claude", lambda: "claude.exe")
-    monkeypatch.setattr("neuralmeter.claude_cli.cli_auth_status", lambda _path: "authenticated")
+    monkeypatch.setattr("neuralmeter.claude_cli.cli_auth_status", lambda *_a, **_k: "authenticated")
 
     class Response:
         def geturl(self):
@@ -112,7 +112,7 @@ def test_cli_metadata_subprocess_has_bounded_output_and_no_auth_env(monkeypatch)
             self.stderr = io.BytesIO(b"private stderr")
 
         def wait(self, timeout):
-            assert timeout == 3
+            assert 0 < timeout <= 3  # sliced wait, never longer than the budget
             return 0
 
         def kill(self):
@@ -144,7 +144,7 @@ def test_cli_auth_status_accepts_public_claude_code_auth_shapes(monkeypatch):
         monkeypatch.setattr(
             claude_cli,
             "_run_cli_metadata",
-            lambda *_args, document=payload: json.dumps(document).encode(),
+            lambda *_args, document=payload, **_kw: json.dumps(document).encode(),
         )
         assert cli_auth_status("C:/trusted/claude.exe") == "authenticated"
 
@@ -165,7 +165,7 @@ def test_cli_auth_status_rejects_untrusted_or_invalid_auth_shapes(monkeypatch):
         monkeypatch.setattr(
             claude_cli,
             "_run_cli_metadata",
-            lambda *_args, document=payload: json.dumps(document).encode(),
+            lambda *_args, document=payload, **_kw: json.dumps(document).encode(),
         )
         expected = (
             "not_authenticated"
@@ -187,7 +187,7 @@ def test_read_usage_requires_cli_and_does_not_touch_credential(tmp_path, monkeyp
 
 def test_bad_or_missing_credentials_are_sanitized(tmp_path, monkeypatch):
     monkeypatch.setattr("neuralmeter.claude_cli.discover_claude", lambda: "C:/claude.exe")
-    monkeypatch.setattr("neuralmeter.claude_cli.cli_auth_status", lambda _: "authenticated")
+    monkeypatch.setattr("neuralmeter.claude_cli.cli_auth_status", lambda *_a, **_k: "authenticated")
     snap = read_usage(path=tmp_path / "missing")
     assert snap.status == "quota_unavailable"
     assert snap.auth_status == "authenticated"
@@ -215,7 +215,9 @@ def test_auth_token_sent_only_to_fixed_url_and_never_in_snapshot(tmp_path, monke
     monkeypatch.setattr("neuralmeter.claude_cli.discover_claude", lambda: "C:/trusted/claude.exe")
     monkeypatch.setattr(
         "neuralmeter.claude_cli._run_cli_metadata",
-        lambda *_args: b'{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}',
+        lambda *_args, **_kw: (
+            b'{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}'
+        ),
     )
 
     class Response:
@@ -256,7 +258,7 @@ def test_credential_rotation_during_usage_request_discards_snapshot(tmp_path, mo
     }
     credential.write_text(json.dumps(payload), encoding="utf-8")
     monkeypatch.setattr("neuralmeter.claude_cli.discover_claude", lambda: "C:/trusted/claude.exe")
-    monkeypatch.setattr("neuralmeter.claude_cli.cli_auth_status", lambda _: "authenticated")
+    monkeypatch.setattr("neuralmeter.claude_cli.cli_auth_status", lambda *_a, **_k: "authenticated")
     before = credential_identity(credential)
 
     class Response:
@@ -318,14 +320,14 @@ def test_expired_credential_does_not_send_request(tmp_path, monkeypatch):
         encoding="utf-8",
     )
     monkeypatch.setattr("neuralmeter.claude_cli.discover_claude", lambda: "C:/trusted/claude.exe")
-    monkeypatch.setattr("neuralmeter.claude_cli.cli_auth_status", lambda _: "authenticated")
+    monkeypatch.setattr("neuralmeter.claude_cli.cli_auth_status", lambda *_a, **_k: "authenticated")
 
     class MustNotOpen:
         def open(self, *_args, **_kwargs):
             raise AssertionError("expired token must not be sent")
 
     original = credential.read_bytes()
-    assert read_usage(path=credential, opener=MustNotOpen()).status == "quota_unavailable"
+    assert read_usage(path=credential, opener=MustNotOpen()).status == "session_expired"
     assert credential.read_bytes() == original
 
 
@@ -344,7 +346,7 @@ def test_http_failures_are_sanitized_and_429_retry_is_bounded(tmp_path, monkeypa
         encoding="utf-8",
     )
     monkeypatch.setattr("neuralmeter.claude_cli.discover_claude", lambda: "C:/trusted/claude.exe")
-    monkeypatch.setattr("neuralmeter.claude_cli.cli_auth_status", lambda _: "authenticated")
+    monkeypatch.setattr("neuralmeter.claude_cli.cli_auth_status", lambda *_a, **_k: "authenticated")
 
     class FailingOpener:
         code = 429

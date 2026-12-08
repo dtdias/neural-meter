@@ -9,7 +9,7 @@ import re
 import threading
 import time
 from collections import defaultdict
-from datetime import date, datetime, tzinfo
+from datetime import date, datetime, timedelta, tzinfo
 from pathlib import Path
 
 from neuralmeter.antigravity_usage import (
@@ -340,7 +340,7 @@ def _scan_entries(
 def _bounded_append(
     paths: list[tuple[Path, Path]], root: Path, candidate: Path, *, partial: list[bool]
 ) -> None:
-    if len(paths) >= MAX_FILES:
+    if len(paths) >= MAX_TRACKED_FILES:
         partial[0] = True
         return
     if not _safe_transcript(root, candidate):
@@ -370,7 +370,7 @@ def _claude_files(
                 cancelled.is_set()
                 or time.monotonic() >= deadline
                 or scan_budget[0] <= 0
-                or len(paths) >= MAX_FILES
+                or len(paths) >= MAX_TRACKED_FILES
             ):
                 return paths, True
             project = root / project_entry.name
@@ -390,7 +390,7 @@ def _claude_files(
                     cancelled.is_set()
                     or time.monotonic() >= deadline
                     or scan_budget[0] <= 0
-                    or len(paths) >= MAX_FILES
+                    or len(paths) >= MAX_TRACKED_FILES
                 ):
                     return paths, True
                 child_path = project / child.name
@@ -415,7 +415,7 @@ def _claude_files(
                         cancelled.is_set()
                         or time.monotonic() >= deadline
                         or scan_budget[0] <= 0
-                        or len(paths) >= MAX_FILES
+                        or len(paths) >= MAX_TRACKED_FILES
                     ):
                         return paths, True
                     agent_path = subagents / agent.name
@@ -438,7 +438,7 @@ def _codex_files(
         if cancelled.is_set() or time.monotonic() >= deadline:
             partial[0] = True
             return
-        if scan_budget[0] <= 0 or directory_budget[0] <= 0 or len(paths) >= MAX_FILES:
+        if scan_budget[0] <= 0 or directory_budget[0] <= 0 or len(paths) >= MAX_TRACKED_FILES:
             partial[0] = True
             return
         directory_budget[0] -= 1
@@ -460,7 +460,7 @@ def _codex_files(
                 cancelled.is_set()
                 or time.monotonic() >= deadline
                 or scan_budget[0] <= 0
-                or len(paths) >= MAX_FILES
+                or len(paths) >= MAX_TRACKED_FILES
             ):
                 partial[0] = True
                 return
@@ -501,72 +501,6 @@ def _codex_files(
     for root in roots:
         visit(root, root, 0)
     return paths, partial[0]
-
-
-def _read_rows(
-    root: Path,
-    path: Path,
-    source: str,
-    cancelled: threading.Event,
-    deadline: float,
-    byte_budget: int,
-    record_budget: int,
-    consume,
-) -> tuple[int, int, bool]:
-    bytes_read = 0
-    records = 0
-    partial = False
-    read_limit = min(MAX_FILE_BYTES, byte_budget)
-    try:
-        with _open_guarded(root, path, cancelled) as stream:
-            if stream is None:
-                return 0, 0, True
-            while records < record_budget and bytes_read < read_limit:
-                if cancelled.is_set() or time.monotonic() >= deadline:
-                    partial = True
-                    break
-                remaining = read_limit - bytes_read
-                raw = stream.readline(min(MAX_LINE_BYTES + 1, remaining))
-                if not raw:
-                    break
-                bytes_read += len(raw)
-                records += 1
-                if len(raw) > MAX_LINE_BYTES:
-                    partial = True
-                    while raw and not raw.endswith(b"\n") and bytes_read < read_limit:
-                        if cancelled.is_set() or time.monotonic() >= deadline:
-                            partial = True
-                            break
-                        remaining = read_limit - bytes_read
-                        raw = stream.readline(min(MAX_LINE_BYTES + 1, remaining))
-                        bytes_read += len(raw)
-                    if raw and not raw.endswith(b"\n"):
-                        partial = True
-                    if cancelled.is_set() or time.monotonic() >= deadline:
-                        break
-                    continue
-                try:
-                    row = _metadata_json(raw, source)
-                except (ValueError, TypeError, UnicodeDecodeError, RecursionError):
-                    partial = True
-                    del raw
-                    continue
-                if not isinstance(row, dict):
-                    partial = True
-                else:
-                    try:
-                        if consume(row) is False:
-                            partial = True
-                    except (ValueError, TypeError, OverflowError, RecursionError):
-                        partial = True
-                del row, raw
-            if records >= record_budget and bytes_read < read_limit:
-                partial = True
-            if bytes_read >= read_limit:
-                partial = True
-    except (OSError, ValueError, RecursionError):
-        partial = True
-    return bytes_read, records, partial
 
 
 def _new_metrics() -> dict:
@@ -676,6 +610,7 @@ def _result(
     layout_version: str,
     cancelled: bool = False,
     ambiguous_codex_sessions: int = 0,
+    zone: tzinfo | None = None,
 ) -> dict:
     if cancelled:
         return _empty("cancelled", semantics, layout_version)
@@ -737,12 +672,95 @@ def _result(
         "observed_at": now_utc.isoformat(),
         "semantics": semantics,
         "layout_version": layout_version,
+        "series": _series_payload(events, now_utc=now_utc, zone=zone),
         "temporal_coverage": {
             "partial": bool(partial or unknown_timestamps),
             "coverage_partial": bool(partial or unknown_timestamps),
             "unknown_timestamp_rows": unknown_timestamps,
             "range_is_complete": False,
         },
+    }
+
+
+SERIES_DAYS = 30
+SERIES_TOP_MODELS = 8
+OTHER_MODEL = "Outros"
+
+
+def _series_metrics(event: dict) -> dict[str, int | None]:
+    """Per-event counters; invalid fields stay None (unavailable), never zero."""
+    invalid = event.get("invalid_fields", ())
+    return {
+        field: None if field in invalid else event.get("metrics", {}).get(field)
+        for field in METRIC_FIELDS
+    }
+
+
+def _add_metrics(target: dict[str, int | None], values: dict[str, int | None]) -> None:
+    for field in METRIC_FIELDS:
+        value = values.get(field)
+        if value is None:
+            continue
+        target[field] = (target[field] or 0) + value
+
+
+def _series_payload(
+    events: list[dict],
+    *,
+    now_utc: datetime,
+    zone: tzinfo | None,
+) -> dict:
+    """Daily per-model series (top-N plus 'Outros') and 24 hourly buckets for local today."""
+    today = (now_utc.astimezone(zone) if zone else now_utc.astimezone()).date()
+    days = [today - timedelta(days=offset) for offset in range(SERIES_DAYS - 1, -1, -1)]
+    day_keys = [day.isoformat() for day in days]
+    window = set(day_keys)
+    today_key = day_keys[-1]
+    per_day: dict[str, dict[str, dict]] = {key: {} for key in day_keys}
+    hourly = [dict.fromkeys(METRIC_FIELDS) for _ in range(24)]
+    model_totals: dict[str, int] = defaultdict(int)
+    for event in events:
+        stamp = event.get("timestamp")
+        if stamp is None or stamp > now_utc:
+            continue
+        local = stamp.astimezone(zone) if zone else stamp.astimezone()
+        key = local.date().isoformat()
+        if key not in window:
+            continue
+        values = _series_metrics(event)
+        model = event.get("model") or UNKNOWN_MODEL
+        _add_metrics(per_day[key].setdefault(model, dict.fromkeys(METRIC_FIELDS)), values)
+        model_totals[model] += sum(value or 0 for value in values.values())
+        if key == today_key:
+            _add_metrics(hourly[local.hour], values)
+    top = sorted(model_totals, key=lambda model: (-model_totals[model], model.casefold()))
+    kept = set(top[:SERIES_TOP_MODELS])
+    daily = []
+    for key in day_keys:
+        buckets = per_day[key]
+        by_model: dict[str, dict] = {}
+        other: dict[str, int | None] = dict.fromkeys(METRIC_FIELDS)
+        for model, values in sorted(buckets.items(), key=lambda item: item[0].casefold()):
+            if model in kept:
+                by_model[model] = {**values}
+            else:
+                _add_metrics(other, values)
+                by_model.setdefault(OTHER_MODEL, dict.fromkeys(METRIC_FIELDS))
+        if OTHER_MODEL in by_model:
+            _add_metrics(by_model[OTHER_MODEL], other)
+        daily.append(
+            {
+                "date": key,
+                "models": [{"model": name, **values} for name, values in by_model.items()],
+            }
+        )
+    return {
+        "days": daily,
+        "top_models": top[:SERIES_TOP_MODELS],
+        "other_model": OTHER_MODEL if len(top) > SERIES_TOP_MODELS else None,
+        "hourly_today": [{"hour": hour, **values} for hour, values in enumerate(hourly)],
+        "date_today": today_key,
+        "window_days": SERIES_DAYS,
     }
 
 
@@ -786,268 +804,6 @@ def _codex_usage_fingerprint(events: list[dict], file_partial: bool) -> tuple[bo
     return bool(file_partial), len(usage_facts), digest.hexdigest()
 
 
-def _read_common(
-    source: str,
-    *,
-    consent_granted: bool,
-    roots: tuple[Path, ...] | None,
-    cancel_event: threading.Event | None,
-    max_seconds: float,
-    now: datetime | None,
-    timezone: tzinfo | None,
-) -> dict:
-    semantics = "claude-request-usage-v1" if source == "claude" else "codex-cumulative-delta-v1"
-    layout_version = LAYOUT_VERSIONS[source]
-    if consent_granted is not True:
-        return _empty("consent_required", semantics, layout_version)
-    cancelled = cancel_event or threading.Event()
-    if cancelled.is_set():
-        return _empty("cancelled", semantics, layout_version)
-    deadline = time.monotonic() + min(max(float(max_seconds), 0.01), MAX_SCAN_SECONDS)
-    now_utc, today_start, seven_start, today_label, seven_label, now_label = _period_bounds(
-        now, timezone
-    )
-    safe_roots = _claude_roots(roots) if source == "claude" else _codex_roots(roots)
-    if not safe_roots:
-        return _empty("no_local_data", semantics, layout_version)
-    paths, partial = (
-        _claude_files(safe_roots, deadline, cancelled)
-        if source == "claude"
-        else _codex_files(safe_roots, deadline, cancelled)
-    )
-    if cancelled.is_set():
-        return _empty("cancelled", semantics, layout_version)
-    events: list[dict] = []
-    total_bytes = total_records = 0
-    seen_file_ids: set[tuple[int, int]] = set()
-    seen_semantic_ids: set[str] = set()
-    seen_row_ids: set[str] = set()
-    codex_sessions: dict[str, dict] = {}
-    for root, path in paths:
-        if cancelled.is_set() or time.monotonic() >= deadline or total_records >= MAX_RECORDS:
-            partial = True
-            break
-        try:
-            stat = path.stat(follow_symlinks=False)
-            file_id = (stat.st_dev, stat.st_ino)
-            if file_id in seen_file_ids:
-                continue
-            seen_file_ids.add(file_id)
-        except OSError:
-            partial = True
-            continue
-        if stat.st_size > MAX_TOTAL_BYTES - total_bytes:
-            partial = True
-            break
-        if source == "claude":
-            file_events, file_partial, semantic_ids = _read_claude_file(
-                root,
-                path,
-                cancelled,
-                deadline,
-                MAX_TOTAL_BYTES - total_bytes,
-                MAX_RECORDS - total_records,
-                now_utc,
-            )
-        else:
-            file_events, file_partial, semantic_ids = _read_codex_file(
-                root,
-                path,
-                cancelled,
-                deadline,
-                MAX_TOTAL_BYTES - total_bytes,
-                MAX_RECORDS - total_records,
-                now_utc,
-            )
-        total_bytes += file_partial.pop("bytes_read", 0)
-        total_records += file_partial.pop("records_read", 0)
-        if source == "codex":
-            if len(semantic_ids) == 1:
-                session_id = next(iter(semantic_ids))
-                fingerprint = _codex_usage_fingerprint(
-                    file_events, bool(file_partial.get("partial"))
-                )
-                existing = codex_sessions.get(session_id)
-                if existing is None:
-                    codex_sessions[session_id] = {
-                        "fingerprint": fingerprint,
-                        "events": file_events,
-                        "conflict": False,
-                    }
-                elif fingerprint != existing["fingerprint"]:
-                    existing["conflict"] = True
-                    existing["events"] = []
-                    partial = True
-            else:
-                events.extend(file_events)
-        else:
-            for event in file_events:
-                dedupe_id = event["dedupe_id"]
-                replay_ids = event.pop("replay_ids")
-                repeated_rows = replay_ids & seen_row_ids
-                seen_row_ids.update(replay_ids)
-                if replay_ids and len(repeated_rows) == len(replay_ids):
-                    continue
-                if dedupe_id not in seen_semantic_ids:
-                    events.append(event)
-                else:
-                    existing = next(item for item in events if item.get("dedupe_id") == dedupe_id)
-                    existing["timestamp"] = max(
-                        (
-                            stamp
-                            for stamp in (existing["timestamp"], event["timestamp"])
-                            if stamp is not None
-                        ),
-                        default=None,
-                    )
-                    if existing["model"] != event["model"]:
-                        existing["model"] = UNKNOWN_MODEL
-                        existing["partial"] = True
-                    for field, value in event["metrics"].items():
-                        if value is not None:
-                            existing["metrics"][field] = max(
-                                existing["metrics"].get(field) or 0, value
-                            )
-                    existing["invalid_fields"].update(event["invalid_fields"])
-                    existing["partial"] |= event["partial"]
-            seen_semantic_ids.update(semantic_ids)
-        partial |= bool(file_partial.get("partial"))
-        if len(events) > MAX_RECORDS:
-            events = events[:MAX_RECORDS]
-            partial = True
-            break
-    if cancelled.is_set():
-        return _empty("cancelled", semantics, layout_version)
-    ambiguous_codex_sessions = 0
-    if source == "codex":
-        for session in codex_sessions.values():
-            if session["conflict"]:
-                ambiguous_codex_sessions += 1
-            else:
-                events.extend(session["events"])
-        partial |= ambiguous_codex_sessions > 0
-    return _result(
-        events,
-        partial,
-        now_utc=now_utc,
-        today_start=today_start,
-        seven_start=seven_start,
-        today_label=today_label,
-        seven_label=seven_label,
-        now_label=now_label,
-        semantics=semantics,
-        layout_version=layout_version,
-        ambiguous_codex_sessions=ambiguous_codex_sessions,
-    )
-
-
-def _read_claude_file(
-    root: Path,
-    path: Path,
-    cancelled: threading.Event,
-    deadline: float,
-    byte_budget: int,
-    record_budget: int,
-    now_utc: datetime,
-) -> tuple[list[dict], dict, set[str]]:
-    requests: dict[str, dict] = {}
-    seen_row_ids: set[str] = set()
-    request_row_ids: dict[str, set[str]] = defaultdict(set)
-    file_status = {"partial": False, "bytes_read": 0, "records_read": 0}
-
-    def consume(row: dict) -> bool:
-        if row.get("type") != "assistant":
-            return True
-        message = row.get("message")
-        if not isinstance(message, dict):
-            file_status["partial"] = True
-            return False
-        usage = message.get("usage")
-        if not isinstance(usage, dict):
-            return True
-        request_id = _safe_identifier(row.get("requestId"))
-        message_id = _safe_identifier(message.get("id"))
-        row_id = _safe_identifier(row.get("uuid"))
-        if row_id is not None:
-            if row_id in seen_row_ids:
-                return True
-            seen_row_ids.add(row_id)
-        stable_id = request_id or message_id or row_id
-        if stable_id is None:
-            file_status["partial"] = True
-            return False
-        model, model_partial = _canonical_model(message.get("model"))
-        stamp = _timestamp(row, now_utc=now_utc)
-        metrics: dict[str, int] = {}
-        invalid_fields: set[str] = set()
-        aliases = {
-            "input_tokens": "input_tokens",
-            "output_tokens": "output_tokens",
-            "cache_read_input_tokens": "cache_read_tokens",
-            "cache_creation_input_tokens": "cache_write_tokens",
-        }
-        for input_field, output_field in aliases.items():
-            if input_field not in usage:
-                continue
-            value = _valid_counter(usage[input_field])
-            if value is None or value > MAX_TOKEN_VALUE:
-                invalid_fields.add(output_field)
-            else:
-                metrics[output_field] = value
-        key = request_id or f"message:{message_id or row_id}"
-        if row_id is not None:
-            request_row_ids[key].add(row_id)
-        entry = requests.get(key)
-        if entry is None:
-            entry = {
-                "model": model,
-                "timestamp": stamp,
-                "metrics": {},
-                "invalid_fields": set(),
-                "partial": model_partial or stamp is None,
-                "dates": set(),
-            }
-            requests[key] = entry
-        elif entry["model"] != model:
-            entry["model"] = UNKNOWN_MODEL
-            entry["partial"] = True
-        if stamp is not None:
-            if entry["timestamp"] is not None and entry["timestamp"].date() != stamp.date():
-                entry["partial"] = True
-            if entry["timestamp"] is None or stamp > entry["timestamp"]:
-                entry["timestamp"] = stamp
-        else:
-            entry["partial"] = True
-        for field, value in metrics.items():
-            entry["metrics"][field] = max(entry["metrics"].get(field, value), value)
-        entry["invalid_fields"].update(invalid_fields)
-        entry["partial"] |= model_partial or bool(invalid_fields)
-        return True
-
-    bytes_read, records_read, read_partial = _read_rows(
-        root, path, "claude", cancelled, deadline, byte_budget, record_budget, consume
-    )
-    file_status.update(
-        bytes_read=bytes_read,
-        records_read=records_read,
-        partial=file_status["partial"] or read_partial,
-    )
-    events = [
-        {
-            "dedupe_id": key,
-            "model": entry["model"],
-            "timestamp": entry["timestamp"],
-            "metrics": {**dict.fromkeys(METRIC_FIELDS), **entry["metrics"]},
-            "invalid_fields": entry["invalid_fields"],
-            "partial": entry["partial"],
-        }
-        for key, entry in requests.items()
-    ]
-    for event in events:
-        event["replay_ids"] = request_row_ids.get(event["dedupe_id"], set())
-    return events, file_status, set(requests)
-
-
 def _codex_read_counters(value: object) -> tuple[dict[str, int], set[str], bool, set[str]]:
     if not isinstance(value, dict):
         return {}, set(METRIC_FIELDS), True, set(METRIC_FIELDS)
@@ -1089,180 +845,728 @@ def _codex_read_counters(value: object) -> tuple[dict[str, int], set[str], bool,
     return metrics, invalid, partial, present
 
 
-def _read_codex_file(
+# --- Incremental scanner (in-memory cursors per service; never persisted) -----------------
+MAX_TRACKED_FILES = 4096
+TAIL_BYTES = 64
+LISTING_TTL_SECONDS = 10.0
+_CODEX_FORK_KEYS = (
+    "forked_from",
+    "forkedFrom",
+    "forked_from_id",
+    "forked_from_ordinal_exclusive",
+    "history_base",
+    "parent_session_id",
+    "parentSessionId",
+)
+_CLAUDE_ALIASES = {
+    "input_tokens": "input_tokens",
+    "output_tokens": "output_tokens",
+    "cache_read_input_tokens": "cache_read_tokens",
+    "cache_creation_input_tokens": "cache_write_tokens",
+}
+
+
+def _new_claude_state() -> dict:
+    return {
+        "requests": {},
+        "seen_row_ids": set(),
+        "request_row_ids": defaultdict(set),
+        "partial": False,
+    }
+
+
+def _new_codex_state() -> dict:
+    return {
+        "session_id": None,
+        "forked": False,
+        "current_model": UNKNOWN_MODEL,
+        "current_model_partial": True,
+        "previous_total": {},
+        "counter_gaps": set(),
+        "total_snapshot_seen": False,
+        "total_invalid_fields": set(),
+        "total_touched_models": set(),
+        "model_context_seen": False,
+        "model_transition_pending": False,
+        "last_total": None,
+        "events": [],
+        "partial": False,
+    }
+
+
+class FileCursor:
+    """Per-file parser position: identity, consumed offset, tail signature and parser state."""
+
+    def __init__(self, source: str, identity: tuple[int, int]):
+        self.source = source
+        self.identity = identity
+        self.size = 0
+        self.mtime_ns = -1
+        self.reset()
+
+    def reset(self) -> None:
+        self.offset = 0
+        self.tail = b""
+        self.partial = False
+        self.skipping = False
+        self.state = _new_claude_state() if self.source == "claude" else _new_codex_state()
+
+
+class HistoryCache:
+    """Incremental cursors kept in memory by one owning service; cleared on revoke/shutdown."""
+
+    def __init__(self):
+        self._roots: dict[str, tuple[str, ...]] = {}
+        self._cursors: dict[str, dict[str, FileCursor]] = {"claude": {}, "codex": {}}
+        self._listings: dict[str, tuple] = {}
+        # Epoch per source: bumped by clear(); a worker that started before a clear holds an
+        # older epoch and its listing write is discarded (see store_listing).
+        self._epochs: dict[str, int] = {"claude": 0, "codex": 0}
+        self._lock = threading.Lock()
+
+    def epoch(self, source: str) -> int:
+        with self._lock:
+            return self._epochs[source]
+
+    def bind(self, source: str, roots) -> tuple[dict[str, FileCursor], int]:
+        """Cursor map for these roots plus the epoch the caller must present when storing."""
+        key = tuple(os.path.normcase(str(root)) for root in roots)
+        with self._lock:
+            if self._roots.get(source) != key:
+                self._roots[source] = key
+                self._cursors[source] = {}
+            return self._cursors[source], self._epochs[source]
+
+    def listing_for(self, source: str, roots) -> tuple[list, bool] | None:
+        """Recent directory listing for these roots; avoids re-walking the tree every cycle."""
+        key = tuple(os.path.normcase(str(root)) for root in roots)
+        with self._lock:
+            entry = self._listings.get(source)
+        if entry is None:
+            return None
+        stored_at, stored_key, listing, partial = entry
+        if stored_key != key or time.monotonic() - stored_at >= LISTING_TTL_SECONDS:
+            return None
+        return list(listing), partial
+
+    def store_listing(self, source: str, roots, listing, partial: bool, epoch: int) -> bool:
+        """Store a listing only if no clear happened since the caller bound; else discard."""
+        key = tuple(os.path.normcase(str(root)) for root in roots)
+        with self._lock:
+            if self._epochs[source] != epoch:
+                return False
+            self._listings[source] = (time.monotonic(), key, list(listing), partial)
+            return True
+
+    def clear(self, source: str | None = None) -> None:
+        """Discard cursors and listings for one source (or both when source is None)."""
+        sources = ("claude", "codex") if source is None else (source,)
+        with self._lock:
+            for name in sources:
+                self._roots.pop(name, None)
+                self._listings.pop(name, None)
+                self._cursors[name] = {}
+                self._epochs[name] += 1
+
+    def file_count(self, source: str) -> int:
+        with self._lock:
+            return len(self._cursors[source])
+
+
+def _read_rows(
     root: Path,
     path: Path,
+    source: str,
+    cancelled: threading.Event,
+    deadline: float,
+    byte_budget: int,
+    record_budget: int,
+    consume,
+    start: int = 0,
+    expected_tail: bytes | None = None,
+    skipping: bool = False,
+) -> tuple[int, int, bool, bytes | None, bool, bool]:
+    """Consume complete JSON lines after ``start``.
+
+    Returns (bytes_consumed, records, partial, tail_signature, tail_ok, skipping_out).
+    An unterminated last line is not consumed and is retried by a later cycle. A line larger
+    than MAX_LINE_BYTES is discarded through its newline, even across cycles (``skipping``).
+    """
+    consumed = 0
+    records = 0
+    partial = False
+    tail: bytes | None = None
+    read_limit = min(MAX_FILE_BYTES, byte_budget)
+    oversized = False
+    try:
+        with _open_guarded(root, path, cancelled) as stream:
+            if stream is None:
+                return 0, 0, True, None, True, skipping
+            if start and expected_tail:
+                stream.seek(start - len(expected_tail))
+                if stream.read(len(expected_tail)) != expected_tail:
+                    return 0, 0, False, None, False, False
+            if start:
+                stream.seek(start)
+            recent = bytearray()
+            if skipping:
+                oversized = True
+                while skipping and consumed < read_limit:
+                    if cancelled.is_set() or time.monotonic() >= deadline:
+                        break
+                    chunk = stream.readline(min(MAX_LINE_BYTES + 1, read_limit - consumed))
+                    if not chunk:
+                        break
+                    consumed += len(chunk)
+                    skipping = not chunk.endswith(b"\n")
+            while not skipping and records < record_budget and consumed < read_limit:
+                if cancelled.is_set() or time.monotonic() >= deadline:
+                    break
+                remaining = read_limit - consumed
+                raw = stream.readline(min(MAX_LINE_BYTES + 1, remaining))
+                if not raw:
+                    break
+                if len(raw) > MAX_LINE_BYTES:
+                    skipped = len(raw)
+                    complete = raw.endswith(b"\n")
+                    while not complete and consumed + skipped < read_limit:
+                        if cancelled.is_set() or time.monotonic() >= deadline:
+                            break
+                        more = stream.readline(
+                            min(MAX_LINE_BYTES + 1, read_limit - consumed - skipped)
+                        )
+                        if not more:
+                            break
+                        skipped += len(more)
+                        complete = more.endswith(b"\n")
+                    consumed += skipped
+                    records += 1
+                    partial = True
+                    oversized = True
+                    recent.clear()
+                    if not complete:
+                        skipping = True  # line continues past this cycle's budget
+                        break
+                    continue
+                if not raw.endswith(b"\n"):
+                    break
+                consumed += len(raw)
+                records += 1
+                recent += raw
+                del recent[:-TAIL_BYTES]
+                try:
+                    row = _metadata_json(raw, source)
+                except (ValueError, TypeError, UnicodeDecodeError, RecursionError):
+                    partial = True
+                    del raw
+                    continue
+                if not isinstance(row, dict):
+                    partial = True
+                else:
+                    try:
+                        if consume(row) is False:
+                            partial = True
+                    except (ValueError, TypeError, OverflowError, RecursionError):
+                        partial = True
+                del row, raw
+            # Tail signature comes from bytes already consumed; an oversized skip leaves no
+            # bytes in memory, so that case re-reads the (already budgeted) tail from disk.
+            if consumed and not oversized:
+                tail = bytes(recent)
+            elif consumed:
+                keep = min(TAIL_BYTES, start + consumed)
+                stream.seek(start + consumed - keep)
+                tail = stream.read(keep)
+            else:
+                tail = expected_tail
+    except (OSError, ValueError, RecursionError):
+        partial = True
+    return consumed, records, partial, tail, True, skipping
+
+
+def _consumer(source: str, state: dict, now_utc: datetime):
+    if source == "claude":
+        return lambda row: _claude_consume(state, row, now_utc)
+    return lambda row: _codex_consume(state, row, now_utc)
+
+
+def _advance_cursor(
+    source: str,
+    root: Path,
+    path: Path,
+    cursor: FileCursor,
     cancelled: threading.Event,
     deadline: float,
     byte_budget: int,
     record_budget: int,
     now_utc: datetime,
-) -> tuple[list[dict], dict, set[str]]:
-    events: list[dict] = []
-    session_id: str | None = None
-    forked = False
-    current_model = UNKNOWN_MODEL
-    current_model_partial = True
-    turn_number = 0
-    previous_total: dict[str, int] = {}
-    counter_gaps: set[str] = set()
-    total_snapshot_seen = False
-    total_invalid_fields: set[str] = set()
-    total_touched_models: set[str] = set()
-    model_context_seen = False
-    model_transition_pending = False
-    file_status = {"partial": False, "bytes_read": 0, "records_read": 0}
+) -> tuple[int, int]:
+    """Read only bytes after cursor.offset; a tail mismatch restarts the file from zero."""
+    consumed, records, partial, tail, tail_ok, skipping = _read_rows(
+        root,
+        path,
+        source,
+        cancelled,
+        deadline,
+        byte_budget,
+        record_budget,
+        _consumer(source, cursor.state, now_utc),
+        start=cursor.offset,
+        expected_tail=cursor.tail or None,
+        skipping=cursor.skipping,
+    )
+    if not tail_ok:
+        cursor.reset()
+        consumed, records, partial, tail, _, skipping = _read_rows(
+            root,
+            path,
+            source,
+            cancelled,
+            deadline,
+            byte_budget,
+            record_budget,
+            _consumer(source, cursor.state, now_utc),
+        )
+    cursor.offset += consumed
+    cursor.skipping = skipping
+    if tail is not None:
+        cursor.tail = tail
+    if partial:
+        cursor.partial = True
+    return consumed, records
 
-    def consume(row: dict) -> bool:
-        nonlocal session_id, forked, current_model, current_model_partial, turn_number
-        nonlocal total_snapshot_seen, model_context_seen, model_transition_pending
-        kind = row.get("type")
-        payload = row.get("payload")
-        if kind == "session_meta":
-            if not isinstance(payload, dict):
-                file_status["partial"] = True
-                return False
-            found_id = _safe_identifier(payload.get("id"))
-            if session_id is not None and found_id != session_id:
-                file_status["partial"] = True
-                forked = True
-            session_id = found_id or session_id
-            forked = forked or any(
-                key in payload
-                and payload.get(key) is not None
-                and payload.get(key) is not False
-                and payload.get(key) != ""
-                for key in (
-                    "forked_from",
-                    "forkedFrom",
-                    "forked_from_id",
-                    "forked_from_ordinal_exclusive",
-                    "history_base",
-                    "parent_session_id",
-                    "parentSessionId",
-                )
-            )
-            if found_id is None:
-                file_status["partial"] = True
-            return found_id is not None
-        if kind == "turn_context":
-            if isinstance(payload, dict):
-                turn_number += 1
-                next_model, next_model_partial = _canonical_model(payload.get("model"))
-                if model_context_seen and next_model != current_model:
-                    model_transition_pending = True
-                current_model, current_model_partial = next_model, next_model_partial
-                model_context_seen = True
-                file_status["partial"] |= current_model_partial
-            return True
-        if (
-            kind != "event_msg"
-            or not isinstance(payload, dict)
-            or payload.get("type") != "token_count"
-        ):
-            return True
-        info = payload.get("info")
-        if not isinstance(info, dict):
-            file_status["partial"] = True
-            return False
-        timestamp = _timestamp(row, now_utc=now_utc)
-        total = info.get("total_token_usage")
-        if isinstance(total, dict):
-            if "model" in info:
-                next_model, next_model_partial = _canonical_model(info.get("model"))
-                if model_context_seen and next_model != current_model:
-                    model_transition_pending = True
-                current_model, current_model_partial = next_model, next_model_partial
-                model_context_seen = True
-            model = current_model
-            model_partial = current_model_partial
-            values, invalid, bad_values, present = _codex_read_counters(total)
-            file_status["partial"] |= model_partial or bad_values or timestamp is None
-            for field in invalid:
-                total_invalid_fields.add(field)
-                counter_gaps.add(field)
-                previous_total.pop(field, None)
-            for field in METRIC_FIELDS:
-                if field not in present:
-                    if field in {"input_tokens", "output_tokens"}:
-                        file_status["partial"] = True
-                    if field in previous_total or not total_snapshot_seen:
-                        counter_gaps.add(field)
-                    if field in previous_total:
-                        file_status["partial"] = True
-            deltas: dict[str, int] = {}
-            for field, value in values.items():
-                if field in invalid:
-                    continue
-                previous = previous_total.get(field)
-                if field in counter_gaps or (previous is None and total_snapshot_seen):
-                    counter_gaps.discard(field)
-                    previous_total[field] = value
-                    file_status["partial"] = True
-                    continue
-                if previous is not None and value < previous:
-                    total_invalid_fields.add(field)
-                    counter_gaps.add(field)
-                    file_status["partial"] = True
-                    previous_total[field] = value
-                    continue
-                deltas[field] = value if previous is None else value - previous
-                previous_total[field] = value
-            attributed_model = UNKNOWN_MODEL if model_transition_pending else model
-            total_touched_models.add(attributed_model)
-            if model_transition_pending:
-                file_status["partial"] = True
-            if deltas or invalid:
-                events.append(
-                    {
-                        "model": attributed_model,
-                        "timestamp": timestamp,
-                        "metrics": {**dict.fromkeys(METRIC_FIELDS), **deltas},
-                        "invalid_fields": set(invalid),
-                        "partial": (
-                            model_partial
-                            or bad_values
-                            or timestamp is None
-                            or model_transition_pending
-                            or bool(counter_gaps)
-                        ),
-                    }
-                )
-            if any(field not in invalid for field in present):
-                model_transition_pending = False
-            total_snapshot_seen = True
-            return True
-        file_status["partial"] = True
+
+def _claude_consume(st: dict, row: dict, now_utc: datetime) -> bool:
+    if row.get("type") != "assistant":
+        return True
+    message = row.get("message")
+    if not isinstance(message, dict):
+        st["partial"] = True
         return False
+    usage = message.get("usage")
+    if not isinstance(usage, dict):
+        return True
+    request_id = _safe_identifier(row.get("requestId"))
+    message_id = _safe_identifier(message.get("id"))
+    row_id = _safe_identifier(row.get("uuid"))
+    if row_id is not None:
+        if row_id in st["seen_row_ids"]:
+            return True
+        st["seen_row_ids"].add(row_id)
+    stable_id = request_id or message_id or row_id
+    if stable_id is None:
+        st["partial"] = True
+        return False
+    model, model_partial = _canonical_model(message.get("model"))
+    stamp = _timestamp(row, now_utc=now_utc)
+    metrics: dict[str, int] = {}
+    invalid_fields: set[str] = set()
+    for input_field, output_field in _CLAUDE_ALIASES.items():
+        if input_field not in usage:
+            continue
+        value = _valid_counter(usage[input_field])
+        if value is None or value > MAX_TOKEN_VALUE:
+            invalid_fields.add(output_field)
+        else:
+            metrics[output_field] = value
+    key = request_id or f"message:{message_id or row_id}"
+    if row_id is not None:
+        st["request_row_ids"][key].add(row_id)
+    requests = st["requests"]
+    entry = requests.get(key)
+    if entry is None:
+        entry = {
+            "model": model,
+            "timestamp": stamp,
+            "metrics": {},
+            "invalid_fields": set(),
+            "partial": model_partial or stamp is None,
+        }
+        requests[key] = entry
+    elif entry["model"] != model:
+        entry["model"] = UNKNOWN_MODEL
+        entry["partial"] = True
+    if stamp is not None:
+        if entry["timestamp"] is not None and entry["timestamp"].date() != stamp.date():
+            entry["partial"] = True
+        if entry["timestamp"] is None or stamp > entry["timestamp"]:
+            entry["timestamp"] = stamp
+    else:
+        entry["partial"] = True
+    for field, value in metrics.items():
+        entry["metrics"][field] = max(entry["metrics"].get(field, value), value)
+    entry["invalid_fields"].update(invalid_fields)
+    entry["partial"] |= model_partial or bool(invalid_fields)
+    return True
 
-    bytes_read, records_read, read_partial = _read_rows(
-        root, path, "codex", cancelled, deadline, byte_budget, record_budget, consume
-    )
-    file_status.update(
-        bytes_read=bytes_read,
-        records_read=records_read,
-        partial=file_status["partial"] or read_partial,
-    )
+
+def _claude_events(st: dict) -> tuple[list[dict], set[str], bool]:
+    events = []
+    for key, entry in st["requests"].items():
+        events.append(
+            {
+                "dedupe_id": key,
+                "model": entry["model"],
+                "timestamp": entry["timestamp"],
+                "metrics": {**dict.fromkeys(METRIC_FIELDS), **entry["metrics"]},
+                "invalid_fields": set(entry["invalid_fields"]),
+                "partial": entry["partial"],
+                "replay_ids": set(st["request_row_ids"].get(key, set())),
+            }
+        )
+    return events, set(st["requests"]), bool(st["partial"])
+
+
+def _codex_consume(st: dict, row: dict, now_utc: datetime) -> bool:
+    kind = row.get("type")
+    payload = row.get("payload")
+    if kind == "session_meta":
+        if not isinstance(payload, dict):
+            st["partial"] = True
+            return False
+        found_id = _safe_identifier(payload.get("id"))
+        if st["session_id"] is not None and found_id != st["session_id"]:
+            st["partial"] = True
+            st["forked"] = True
+        st["session_id"] = found_id or st["session_id"]
+        st["forked"] = st["forked"] or any(
+            key in payload
+            and payload.get(key) is not None
+            and payload.get(key) is not False
+            and payload.get(key) != ""
+            for key in _CODEX_FORK_KEYS
+        )
+        if found_id is None:
+            st["partial"] = True
+        return found_id is not None
+    if kind == "turn_context":
+        if isinstance(payload, dict):
+            next_model, next_partial = _canonical_model(payload.get("model"))
+            if st["model_context_seen"] and next_model != st["current_model"]:
+                st["model_transition_pending"] = True
+            st["current_model"], st["current_model_partial"] = next_model, next_partial
+            st["model_context_seen"] = True
+            st["partial"] |= next_partial
+        return True
+    if kind != "event_msg" or not isinstance(payload, dict) or payload.get("type") != "token_count":
+        return True
+    info = payload.get("info")
+    if not isinstance(info, dict):
+        st["partial"] = True
+        return False
+    timestamp = _timestamp(row, now_utc=now_utc)
+    total = info.get("total_token_usage")
+    if not isinstance(total, dict):
+        st["partial"] = True
+        return False
+    if "model" in info:
+        next_model, next_partial = _canonical_model(info.get("model"))
+        if st["model_context_seen"] and next_model != st["current_model"]:
+            st["model_transition_pending"] = True
+        st["current_model"], st["current_model_partial"] = next_model, next_partial
+        st["model_context_seen"] = True
+    model = st["current_model"]
+    model_partial = st["current_model_partial"]
+    values, invalid, bad_values, present = _codex_read_counters(total)
+    st["partial"] |= model_partial or bad_values or timestamp is None
+    for field in invalid:
+        st["total_invalid_fields"].add(field)
+        st["counter_gaps"].add(field)
+        st["previous_total"].pop(field, None)
+    for field in METRIC_FIELDS:
+        if field not in present:
+            if field in {"input_tokens", "output_tokens"}:
+                st["partial"] = True
+            if field in st["previous_total"] or not st["total_snapshot_seen"]:
+                st["counter_gaps"].add(field)
+            if field in st["previous_total"]:
+                st["partial"] = True
+    # Repeated cumulative snapshot carries no new usage: ignore it entirely.
+    if not invalid and st["last_total"] is not None and values == st["last_total"]:
+        return True
+    deltas: dict[str, int] = {}
+    for field, value in values.items():
+        if field in invalid:
+            continue
+        previous = st["previous_total"].get(field)
+        if field in st["counter_gaps"] or (previous is None and st["total_snapshot_seen"]):
+            st["counter_gaps"].discard(field)
+            st["previous_total"][field] = value
+            st["partial"] = True
+            continue
+        if previous is not None and value < previous:
+            st["total_invalid_fields"].add(field)
+            st["counter_gaps"].add(field)
+            st["partial"] = True
+            st["previous_total"][field] = value
+            continue
+        deltas[field] = value if previous is None else value - previous
+        st["previous_total"][field] = value
+    st["last_total"] = dict(values) if not invalid else None
+    # Preferred source: per-turn last_token_usage when present and well formed.
+    last = info.get("last_token_usage")
+    if isinstance(last, dict):
+        last_values, last_invalid, last_bad, _ = _codex_read_counters(last)
+        if last_values or last_invalid:
+            deltas = {
+                field: value for field, value in last_values.items() if field not in last_invalid
+            }
+            invalid = set(invalid) | last_invalid
+            bad_values = bad_values or last_bad
+            if last_bad:
+                st["partial"] = True
+    attributed_model = UNKNOWN_MODEL if st["model_transition_pending"] else model
+    st["total_touched_models"].add(attributed_model)
+    if st["model_transition_pending"]:
+        st["partial"] = True
+    if deltas or invalid:
+        st["events"].append(
+            {
+                "model": attributed_model,
+                "timestamp": timestamp,
+                "metrics": {**dict.fromkeys(METRIC_FIELDS), **deltas},
+                "invalid_fields": set(invalid),
+                "partial": (
+                    model_partial
+                    or bad_values
+                    or timestamp is None
+                    or st["model_transition_pending"]
+                    or bool(st["counter_gaps"])
+                ),
+            }
+        )
+    if any(field not in invalid for field in present):
+        st["model_transition_pending"] = False
+    st["total_snapshot_seen"] = True
+    return True
+
+
+def _codex_events(st: dict) -> tuple[list[dict], set[str], bool]:
+    session_id = st["session_id"]
     if session_id is None:
-        file_status["partial"] = True
-        return [], file_status, set()
-    if forked:
-        file_status["partial"] = True
-        return [], file_status, {session_id}
-    if total_invalid_fields:
-        for model in total_touched_models or {UNKNOWN_MODEL}:
+        return [], set(), True
+    if st["forked"]:
+        return [], {session_id}, True
+    events = [
+        {
+            **event,
+            "metrics": dict(event["metrics"]),
+            "invalid_fields": set(event["invalid_fields"]),
+            "session_id": session_id,
+        }
+        for event in st["events"]
+    ]
+    if st["total_invalid_fields"]:
+        for model in st["total_touched_models"] or {UNKNOWN_MODEL}:
             events.append(
                 {
                     "model": model,
                     "timestamp": None,
                     "metrics": dict.fromkeys(METRIC_FIELDS),
-                    "invalid_fields": set(total_invalid_fields),
+                    "invalid_fields": set(st["total_invalid_fields"]),
                     "partial": True,
+                    "session_id": session_id,
                 }
             )
-    for event in events:
-        event["session_id"] = session_id
-    return events, file_status, {session_id}
+    return events, {session_id}, bool(st["partial"])
+
+
+def _cursor_events(source: str, cursor: FileCursor) -> tuple[list[dict], set[str], bool]:
+    events, semantic_ids, partial = (
+        _claude_events(cursor.state) if source == "claude" else _codex_events(cursor.state)
+    )
+    return events, semantic_ids, bool(partial or cursor.partial)
+
+
+def _read_common(
+    source: str,
+    *,
+    consent_granted: bool,
+    roots: tuple[Path, ...] | None,
+    cancel_event: threading.Event | None,
+    max_seconds: float,
+    now: datetime | None,
+    timezone: tzinfo | None,
+    cache: HistoryCache | None = None,
+) -> dict:
+    semantics = "claude-request-usage-v1" if source == "claude" else "codex-cumulative-delta-v1"
+    layout_version = LAYOUT_VERSIONS[source]
+    if consent_granted is not True:
+        return _empty("consent_required", semantics, layout_version)
+    cancelled = cancel_event or threading.Event()
+    if cancelled.is_set():
+        return _empty("cancelled", semantics, layout_version)
+    deadline = time.monotonic() + min(max(float(max_seconds), 0.01), MAX_SCAN_SECONDS)
+    now_utc, today_start, seven_start, today_label, seven_label, now_label = _period_bounds(
+        now, timezone
+    )
+    safe_roots = _claude_roots(roots) if source == "claude" else _codex_roots(roots)
+    if not safe_roots:
+        return _empty("no_local_data", semantics, layout_version)
+    cache = cache if cache is not None else HistoryCache()
+    cursors, epoch = cache.bind(source, safe_roots)
+    recent = cache.listing_for(source, safe_roots)
+    if recent is not None:
+        listing, partial = recent
+    else:
+        listing, partial = (
+            _claude_files(safe_roots, deadline, cancelled)
+            if source == "claude"
+            else _codex_files(safe_roots, deadline, cancelled)
+        )
+        if cancelled.is_set():
+            return _empty("cancelled", semantics, layout_version)
+        cache.store_listing(source, safe_roots, listing, partial, epoch)
+    if cancelled.is_set():
+        return _empty("cancelled", semantics, layout_version)
+    entries = []
+    seen_identities: set[tuple[int, int]] = set()
+    for root, path in listing:
+        try:
+            stat = path.stat(follow_symlinks=False)
+        except OSError:
+            partial = True
+            continue
+        identity = (stat.st_dev, stat.st_ino)
+        if identity in seen_identities:
+            continue
+        seen_identities.add(identity)
+        entries.append((root, path, stat))
+    # Newest transcripts first: budgets cut the oldest history, and cursors advance over cycles.
+    entries.sort(key=lambda item: item[2].st_mtime_ns, reverse=True)
+    live = {str(path) for _, path, _ in entries}
+    for key in [key for key in cursors if key not in live]:
+        del cursors[key]
+    pending = False
+    cycle_files = total_bytes = total_records = 0
+    for root, path, stat in entries:
+        key = str(path)
+        identity = (stat.st_dev, stat.st_ino)
+        cursor = cursors.get(key)
+        if cursor is not None and (cursor.identity != identity or stat.st_size < cursor.offset):
+            cursor = None  # rotation or truncation: restart this file from zero
+            cursors.pop(key, None)
+        if cursor is not None and stat.st_size == cursor.offset:
+            if stat.st_mtime_ns == cursor.mtime_ns:
+                continue
+        has_new_bytes = cursor is None or stat.st_size > cursor.offset
+        if cursor is None:
+            cursor = FileCursor(source, identity)
+            cursors[key] = cursor
+        if (
+            cycle_files >= MAX_FILES
+            or total_bytes >= MAX_TOTAL_BYTES
+            or total_records >= MAX_RECORDS
+            or cancelled.is_set()
+            or time.monotonic() >= deadline
+        ):
+            pending = pending or has_new_bytes
+            continue
+        consumed, records = _advance_cursor(
+            source,
+            root,
+            path,
+            cursor,
+            cancelled,
+            deadline,
+            MAX_TOTAL_BYTES - total_bytes,
+            MAX_RECORDS - total_records,
+            now_utc,
+        )
+        total_bytes += consumed
+        total_records += records
+        cycle_files += 1
+        cursor.size = stat.st_size
+        cursor.mtime_ns = stat.st_mtime_ns
+    for _, path, stat in entries:
+        cursor = cursors.get(str(path))
+        if cursor is None or stat.st_size > cursor.offset:
+            pending = True
+    if cancelled.is_set():
+        return _empty("cancelled", semantics, layout_version)
+    events: list[dict] = []
+    seen_row_ids: set[str] = set()
+    seen_semantic_ids: set[str] = set()
+    codex_sessions: dict[str, dict] = {}
+    index: dict[str, dict] = {}
+    for _, path, _ in entries:
+        cursor = cursors.get(str(path))
+        if cursor is None:
+            continue
+        file_events, semantic_ids, file_partial = _cursor_events(source, cursor)
+        partial |= file_partial
+        if source == "codex":
+            if len(semantic_ids) == 1:
+                session_id = next(iter(semantic_ids))
+                fingerprint = _codex_usage_fingerprint(file_events, bool(file_partial))
+                existing = codex_sessions.get(session_id)
+                if existing is None:
+                    codex_sessions[session_id] = {
+                        "fingerprint": fingerprint,
+                        "events": file_events,
+                        "conflict": False,
+                    }
+                elif fingerprint != existing["fingerprint"]:
+                    existing["conflict"] = True
+                    existing["events"] = []
+                    partial = True
+            else:
+                events.extend(file_events)
+            continue
+        for event in file_events:
+            dedupe_id = event["dedupe_id"]
+            replay_ids = event.pop("replay_ids")
+            repeated_rows = replay_ids & seen_row_ids
+            seen_row_ids.update(replay_ids)
+            if replay_ids and len(repeated_rows) == len(replay_ids):
+                continue
+            if dedupe_id not in seen_semantic_ids:
+                events.append(event)
+                index[dedupe_id] = event
+                continue
+            existing = index.get(dedupe_id)
+            if existing is None:
+                continue
+            existing["timestamp"] = max(
+                (
+                    stamp
+                    for stamp in (existing["timestamp"], event["timestamp"])
+                    if stamp is not None
+                ),
+                default=None,
+            )
+            if existing["model"] != event["model"]:
+                existing["model"] = UNKNOWN_MODEL
+                existing["partial"] = True
+            for field, value in event["metrics"].items():
+                if value is not None:
+                    existing["metrics"][field] = max(existing["metrics"].get(field) or 0, value)
+            existing["invalid_fields"].update(event["invalid_fields"])
+            existing["partial"] |= event["partial"]
+        seen_semantic_ids.update(semantic_ids)
+    ambiguous_codex_sessions = 0
+    if source == "codex":
+        for session in codex_sessions.values():
+            if session["conflict"]:
+                ambiguous_codex_sessions += 1
+            else:
+                events.extend(session["events"])
+        partial |= ambiguous_codex_sessions > 0
+    partial |= pending
+    return _result(
+        events,
+        partial,
+        now_utc=now_utc,
+        today_start=today_start,
+        seven_start=seven_start,
+        today_label=today_label,
+        seven_label=seven_label,
+        now_label=now_label,
+        semantics=semantics,
+        layout_version=layout_version,
+        ambiguous_codex_sessions=ambiguous_codex_sessions,
+        zone=timezone,
+    )
 
 
 def read_claude_history(
@@ -1273,6 +1577,7 @@ def read_claude_history(
     max_seconds: float = MAX_SCAN_SECONDS,
     now: datetime | None = None,
     timezone: tzinfo | None = None,
+    cache: HistoryCache | None = None,
 ) -> dict:
     """Read counters from known Claude Code project/session JSONL layouts only."""
     return _read_common(
@@ -1283,6 +1588,7 @@ def read_claude_history(
         max_seconds=max_seconds,
         now=now,
         timezone=timezone,
+        cache=cache,
     )
 
 
@@ -1294,6 +1600,7 @@ def read_codex_history(
     max_seconds: float = MAX_SCAN_SECONDS,
     now: datetime | None = None,
     timezone: tzinfo | None = None,
+    cache: HistoryCache | None = None,
 ) -> dict:
     """Read Codex token snapshots from known sessions/archive JSONL layouts."""
     return _read_common(
@@ -1304,4 +1611,5 @@ def read_codex_history(
         max_seconds=max_seconds,
         now=now,
         timezone=timezone,
+        cache=cache,
     )

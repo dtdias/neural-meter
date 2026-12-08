@@ -1,3 +1,16 @@
+import {
+  FIELD_LABELS,
+  TOKEN_FIELDS,
+  cacheHitRatio,
+  donut,
+  formatCompact,
+  hourlyBars,
+  ring,
+  stackedBars,
+  sumKnown,
+  totalTokens,
+} from "/charts.js";
+
 const CARD_SOURCES = {
   claude: "Claude Code",
   codex: "Codex CLI",
@@ -38,25 +51,23 @@ function number(value, approximate = false) {
 }
 
 function renderQuota(card, label, quota) {
-  const line = node("div", "quota-line");
   const percent = quota && Number.isFinite(quota.percent) ? quota.percent : null;
-  line.append(node("span", "", label), node("strong", "", percent === null ? "—" : `${percent}%`));
-  card.append(line);
   const reset = quota?.reset_at ? new Date(quota.reset_at) : null;
-  const resetLine = node("div", "quota-reset");
-  if (reset && Number.isFinite(reset.getTime()) && reset.getTime() > Date.now() && percent !== null) {
-    resetLine.textContent = `Renova em ${reset.toLocaleString("pt-BR")}`;
-    resetLine.title = reset.toISOString();
-  } else {
-    resetLine.textContent = quota?.expired ? "Janela expirada · verificar novamente" : "Renovação desconhecida";
-  }
-  card.append(resetLine);
-  if (percent === null) return;
-  const meter = node("progress", "meter");
-  meter.max = 100;
-  meter.value = Math.max(0, Math.min(100, percent));
-  meter.setAttribute("aria-label", `${label} utilizado`);
-  card.append(meter);
+  const resetText =
+    reset && Number.isFinite(reset.getTime()) && reset.getTime() > Date.now() && percent !== null
+      ? `Renova em ${reset.toLocaleString("pt-BR")}`
+      : quota?.expired
+        ? "Janela expirada · verificar novamente"
+        : "Renovação desconhecida";
+  const row = node("div", "quota-row");
+  const text = node("div", "quota-text");
+  const line = node("div", "quota-line");
+  line.append(node("span", "", label), node("strong", "", percent === null ? "—" : `${percent}%`));
+  const resetLine = node("div", "quota-reset", resetText);
+  if (reset && Number.isFinite(reset.getTime())) resetLine.title = reset.toISOString();
+  text.append(line, resetLine);
+  row.append(text, ring(percent, { label, reset: resetText }));
+  card.append(row);
 }
 
 function selectedModels(source) {
@@ -195,6 +206,108 @@ function renderModels(data) {
   }
 }
 
+const CHART_SOURCE_NAMES = { claude_history: "Claude Code", codex_history: "Codex CLI" };
+
+function renderKpis(data, sourceId) {
+  const kpis = document.querySelector("#kpis");
+  kpis.replaceChildren();
+  const source = data.sources[sourceId] || {};
+  const periods = source.periods || {};
+  const series = source.series;
+  const sevenDays = periods.last_7_days ? totalTokens(sumModels(periods.last_7_days.models)) : null;
+  const today = periods.today ? totalTokens(sumModels(periods.today.models)) : null;
+  const windowMetrics = series?.days ? sumModels(series.days.flatMap((day) => day.models)) : null;
+  const thirtyDays = windowMetrics ? totalTokens(windowMetrics) : null;
+  const top = series?.days ? topModel(series.days) : null;
+  const items = [
+    ["Tokens hoje", today === null ? "indisponível" : formatCompact(today), "Contagens locais do dia"],
+    ["Tokens 7 dias", sevenDays === null ? "indisponível" : formatCompact(sevenDays), "Janela local de 7 dias"],
+    ["Tokens 30 dias", thirtyDays === null ? "indisponível" : formatCompact(thirtyDays), "Série diária local"],
+    ["Cache hit", cacheHitRatio(windowMetrics) === null ? "indisponível" : `${Math.round(cacheHitRatio(windowMetrics) * 100)}%`, "Estimativa: leitura de cache ÷ (entrada + leitura + gravação)"],
+    ["Modelo principal", top ?? "indisponível", "Maior soma de tokens em 30 dias"],
+  ];
+  for (const [label, value, hint] of items) {
+    const card = node("div", "kpi");
+    card.append(node("div", "kpi-label", label), node("div", "kpi-value", value), node("div", "kpi-hint", hint));
+    kpis.append(card);
+  }
+}
+
+function sumModels(models) {
+  const metrics = Object.fromEntries(TOKEN_FIELDS.map((field) => [field, sumKnown((models || []).map((model) => model[field]))]));
+  return metrics;
+}
+
+function topModel(days) {
+  const totals = new Map();
+  for (const day of days) {
+    for (const model of day.models) {
+      const value = totalTokens(model);
+      if (value === null) continue;
+      totals.set(model.model, (totals.get(model.model) || 0) + value);
+    }
+  }
+  let best = null;
+  for (const [name, value] of totals) if (!best || value > best[1]) best = [name, value];
+  return best ? best[0] : null;
+}
+
+let lastChartSignature = "";
+
+function renderCharts(data) {
+  const sourceId = historySource.value;
+  const source = data.sources[sourceId] || {};
+  const series = source.series;
+  // Re-render only when the sanitized data changes: keeps tooltips stable between 3 s polls.
+  const signature = `${sourceId}|${JSON.stringify([source.series ?? null, source.periods ?? null, source.consent, source.status])}`;
+  if (signature === lastChartSignature) return;
+  lastChartSignature = signature;
+  const hasSeries = Boolean(series && Array.isArray(series.days) && series.days.length);
+  document.querySelector("#charts-source").textContent = `${(CHART_SOURCE_NAMES[sourceId] || "Fonte").toUpperCase()} · SÉRIE LOCAL`;
+  const hosts = ["#chart-daily", "#chart-donut", "#chart-hourly", "#chart-mix"].map((id) => document.querySelector(id));
+  renderKpis(data, sourceId);
+  const note = document.querySelector("#chart-note");
+  if (!hasSeries) {
+    note.textContent = sourceId === "antigravity_cli"
+      ? "Séries diárias não são geradas para Antigravity; use a tabela de consumo abaixo."
+      : !source.consent
+        ? "Autorize o histórico local para ver séries. Ausência de dado é mostrada como indisponível."
+        : "Série indisponível nesta leitura; nenhum valor foi presumido.";
+    for (const host of hosts) host.replaceChildren(node("p", "chart-empty", "indisponível"));
+    return;
+  }
+  const days = series.days.map((day) => ({ date: day.date, models: day.models }));
+  const segments = TOKEN_FIELDS.map((field, index) => ({
+    key: field,
+    label: FIELD_LABELS[field],
+    color: `var(--chart-${index + 1})`,
+    value: (day) => sumModels(day.models)[field],
+  }));
+  stackedBars(hosts[0], days, segments, { label: `Tokens por dia · ${CHART_SOURCE_NAMES[sourceId]}` });
+
+  const totals = series.top_models.map((model) => ({
+    label: model,
+    value: totalTokens(sumModels(days.flatMap((day) => day.models.filter((item) => item.model === model)))),
+  }));
+  const other = days.flatMap((day) => day.models.filter((item) => item.model === "Outros"));
+  if (other.length) totals.push({ label: "Outros", value: totalTokens(sumModels(other)) });
+  donut(hosts[1], totals.filter((item) => item.value !== null), { label: "Participação por modelo · 30 dias", center: "30 dias" });
+
+  hourlyBars(hosts[2], series.hourly_today || [], { label: "Tokens por hora · hoje" });
+
+  const mixSegments = [...series.top_models, ...(other.length ? ["Outros"] : [])].map((model, index) => ({
+    key: model,
+    label: model,
+    color: `var(--chart-${(index % 8) + 1})`,
+    value: (day) => {
+      const match = day.models.filter((item) => item.model === model);
+      return match.length ? totalTokens(sumModels(match)) : null;
+    },
+  }));
+  stackedBars(hosts[3], days, mixSegments, { label: "Mix de modelos por dia" });
+  note.textContent = `Janela de ${series.window_days} dias locais. Estimativa rotulada a partir de contadores; sem preço em dólar. Cobertura parcial quando o histórico for truncado.`;
+}
+
 function renderConsent(data) {
   for (const [id, capability] of Object.entries(CONSENT_SOURCES)) {
     let checkbox = controls.querySelector(`[data-source="${id}"]`);
@@ -246,13 +359,65 @@ async function mutate(path, payload = {}) {
   return response.json();
 }
 
+// One snapshot read at a time. A request made while one is running is queued and runs once
+// after it, so the UI never publishes an older snapshot over a newer one and no poll is left
+// half-finished. Each read has its own AbortController and timeout; aborts are handled here.
+const SNAPSHOT_TIMEOUT_MS = 8000;
+let loadRunning = false;
+let loadQueued = false;
+
+async function readSnapshotOnce() {
+  // Phase 1 (network): only aborts and transport loss are silent; the next poll retries.
+  // Silence here keeps transient states from overwriting notices such as the shutdown message.
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), SNAPSHOT_TIMEOUT_MS);
+  let data;
+  try {
+    const response = await fetch("/api/snapshot", {
+      headers: { Accept: "application/json" },
+      credentials: "same-origin",
+      signal: controller.signal,
+    });
+    if (!response.ok) return;
+    data = await response.json();
+  } catch (error) {
+    if (error?.name === "AbortError" || error instanceof TypeError) return;
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+  // Phase 2 (render): a rendering failure is a real defect and must be visible.
+  snapshot = data;
+  try {
+    renderCards(snapshot);
+    renderModels(snapshot);
+    renderCharts(snapshot);
+    renderConsent(snapshot);
+  } catch (error) {
+    console.error("NeuralMeter: falha ao renderizar dados locais", error);
+    notify("Erro ao exibir dados locais; recarregue o dashboard.");
+  }
+}
+
 async function load() {
-  const response = await fetch("/api/snapshot", { headers: { Accept: "application/json" }, credentials: "same-origin" });
-  if (!response.ok) return;
-  snapshot = await response.json();
-  renderCards(snapshot);
-  renderModels(snapshot);
-  renderConsent(snapshot);
+  if (loadRunning) {
+    loadQueued = true;
+    return;
+  }
+  loadRunning = true;
+  try {
+    do {
+      loadQueued = false;
+      try {
+        await readSnapshotOnce();
+      } catch (error) {
+        console.error("NeuralMeter: leitura de snapshot inválida", error);
+        notify("Resposta local inválida; tentando novamente.");
+      }
+    } while (loadQueued);
+  } finally {
+    loadRunning = false;
+  }
 }
 
 theme.value = ["graphite", "light", "aurora"].includes(localStorage.getItem("nm-theme")) ? localStorage.getItem("nm-theme") : "graphite";
@@ -274,7 +439,7 @@ historySource.value = ["claude_history", "codex_history", "antigravity_cli"].inc
   : "antigravity_cli";
 historySource.addEventListener("change", () => {
   localStorage.setItem("nm-history-source", historySource.value);
-  if (snapshot) renderModels(snapshot);
+  if (snapshot) renderModels(snapshot), renderCharts(snapshot);
 });
 refresh.addEventListener("click", async () => {
   refresh.disabled = true;

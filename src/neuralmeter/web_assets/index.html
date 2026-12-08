@@ -7,7 +7,7 @@
     <title>NeuralMeter — Dashboard local</title>
     <link rel="icon" href="/assets/icons/mark.svg" type="image/svg+xml">
     <link rel="stylesheet" href="/style.css">
-    <script src="/app.js" defer></script>
+    <script type="module" src="/app.js"></script>
   </head>
   <body>
     <div class="shell">
@@ -38,6 +38,17 @@
             <button id="shutdown" class="button secondary" type="button">Encerrar NeuralMeter</button></div>
         </section>
         <section id="source-cards" class="source-grid" aria-live="polite" aria-busy="true"></section>
+        <section id="charts" class="usage-panel" aria-labelledby="charts-title">
+          <div class="section-head"><div><p id="charts-source" class="eyebrow">CLAUDE CODE · SÉRIE LOCAL</p><h2 id="charts-title">Tendência de consumo</h2></div></div>
+          <div id="kpis" class="kpi-grid" aria-live="polite"></div>
+          <div class="chart-grid">
+            <figure class="chart-card wide"><figcaption>Tokens por dia · 30 dias</figcaption><div id="chart-daily" class="chart-host"></div></figure>
+            <figure class="chart-card"><figcaption>Participação por modelo · 30 dias</figcaption><div id="chart-donut" class="chart-host"></div></figure>
+            <figure class="chart-card"><figcaption>Tokens por hora · hoje</figcaption><div id="chart-hourly" class="chart-host"></div></figure>
+            <figure class="chart-card wide"><figcaption>Mix de modelos por dia</figcaption><div id="chart-mix" class="chart-host"></div></figure>
+          </div>
+          <p id="chart-note" class="subtle"></p>
+        </section>
         <section id="models" class="usage-panel">
           <div class="section-head"><div><p id="history-source-label" class="eyebrow">ANTIGRAVITY · HISTÓRICO LOCAL</p><h2>Consumo por modelo</h2></div>
             <div class="history-controls">

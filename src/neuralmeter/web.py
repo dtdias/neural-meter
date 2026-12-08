@@ -16,6 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from neuralmeter.cli_history import HistoryCache
 from neuralmeter.config import get_data_dir
 from neuralmeter.ui.settings import load_settings
 
@@ -34,6 +35,10 @@ CONSENT_KEYS = {
     "antigravity": "antigravity_enabled",
 }
 _KNOWN_MODELS = {"Modelo não identificado"}
+_HISTORY_CONSENT_SOURCES = {
+    "claude_cli_usage_enabled": "claude",
+    "codex_cli_usage_enabled": "codex",
+}
 _STATUS_LABELS = {
     "available": "Dados disponíveis",
     "partial": "Cobertura parcial",
@@ -44,6 +49,7 @@ _STATUS_LABELS = {
     "not_authenticated": "Sessão não autenticada",
     "unsupported_auth": "Sessão incompatível",
     "quota_unavailable": "Quota indisponível",
+    "session_expired": "Sessão expirada; abra o Claude Code para renovar",
     "request_failed": "Falha de consulta",
     "rate_limited": "Consulta limitada; aguardando nova tentativa",
     "timeout": "Consulta expirou",
@@ -95,6 +101,7 @@ _STATIC_ASSETS = {
     "/": (_WEB_ASSET_DIR / "index.html", "text/html; charset=utf-8", 64 * 1024),
     "/style.css": (_WEB_ASSET_DIR / "style.css", "text/css; charset=utf-8", 64 * 1024),
     "/app.js": (_WEB_ASSET_DIR / "app.js", "text/javascript; charset=utf-8", 64 * 1024),
+    "/charts.js": (_WEB_ASSET_DIR / "charts.js", "text/javascript; charset=utf-8", 64 * 1024),
 }
 _STATIC_BYTES = {}
 for _route, (_asset, _mime, _limit) in _STATIC_ASSETS.items():
@@ -296,6 +303,7 @@ def _empty_source_payload() -> dict:
         "coverage_partial": False,
         "observed_at": None,
         "identity_known": False,
+        "series": None,
     }
 
 
@@ -602,6 +610,59 @@ def _agy_dto(value: dict) -> dict:
     return result
 
 
+_SERIES_METRICS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
+
+
+def _series_metrics_dto(value: object) -> dict:
+    source = value if isinstance(value, dict) else {}
+    return {field: _count(source.get(field)) for field in _SERIES_METRICS}
+
+
+def _series_dto(value: object) -> dict | None:
+    """Sanitized daily/hourly token series: counts and canonical model ids only."""
+    if not isinstance(value, dict):
+        return None
+    days = []
+    raw_days = value.get("days") if isinstance(value.get("days"), list) else []
+    for item in raw_days[:31]:
+        if not isinstance(item, dict) or not isinstance(item.get("date"), str):
+            continue
+        try:
+            day = datetime.fromisoformat(item["date"]).date().isoformat()
+        except ValueError:
+            continue
+        rows = item.get("models") if isinstance(item.get("models"), list) else []
+        days.append(
+            {
+                "date": day,
+                "models": [
+                    {
+                        "model": row["model"]
+                        if row["model"] == "Outros"
+                        else _safe_model(row["model"]),
+                        **_series_metrics_dto(row),
+                    }
+                    for row in rows[:16]
+                    if isinstance(row, dict) and isinstance(row.get("model"), str)
+                ],
+            }
+        )
+    hourly_raw = value.get("hourly_today") if isinstance(value.get("hourly_today"), list) else []
+    hourly = [
+        {"hour": index, **_series_metrics_dto(item)}
+        for index, item in enumerate(hourly_raw[:24])
+        if isinstance(item, dict)
+    ]
+    top = value.get("top_models") if isinstance(value.get("top_models"), list) else []
+    return {
+        "days": days,
+        "top_models": [_safe_model(name) for name in top[:8]],
+        "other_model": "Outros" if value.get("other_model") else None,
+        "hourly_today": hourly,
+        "window_days": 30,
+    }
+
+
 def _history_dto(value: dict) -> dict:
     result = _agy_dto(value)
     totals = value.get("totals")
@@ -609,6 +670,7 @@ def _history_dto(value: dict) -> dict:
         for field in ("input_tokens", "output_tokens"):
             if field in totals:
                 result["totals"][field] = _count(totals[field])
+    result["series"] = _series_dto(value.get("series"))
     observed = value.get("observed_at")
     if isinstance(observed, str) and len(observed) <= 64:
         try:
@@ -968,6 +1030,11 @@ class _SourceService:
         self.closed = False
         self.identity_thread: threading.Thread | None = None
         readers = self._readers()
+        # In-memory incremental history cursors owned by this service (never on disk).
+        history_reader = readers.get("claude_history")
+        self.history_cache = getattr(history_reader, "cache", None)
+        if self.history_cache is None:
+            self.history_cache = HistoryCache()
         for source in _WORKER_SOURCES:
             worker = _OwnedSource(
                 source,
@@ -1039,11 +1106,15 @@ class _SourceService:
         from neuralmeter.antigravity_cli import read_antigravity_cli_quota
         from neuralmeter.antigravity_usage import read_antigravity_usage
         from neuralmeter.claude_cli import read_usage
-        from neuralmeter.cli_history import read_claude_history, read_codex_history
+        from neuralmeter.cli_history import HistoryCache, read_claude_history, read_codex_history
         from neuralmeter.codex_cli import read_codex_quota
 
-        def claude(_cancel):
-            return read_usage(timeout=5)
+        # One cache per service instance (_readers runs once per service); exposed on the
+        # history readers so the service can discard it on revoke or shutdown.
+        cache = HistoryCache()
+
+        def claude(cancel):
+            return read_usage(timeout=5, cancel_event=cancel)
 
         def codex(cancel):
             return read_codex_quota(cancel_event=cancel)
@@ -1061,10 +1132,13 @@ class _SourceService:
             return read_antigravity_quota(cancel_event=cancel)
 
         def claude_history(cancel):
-            return read_claude_history(consent_granted=True, cancel_event=cancel)
+            return read_claude_history(consent_granted=True, cancel_event=cancel, cache=cache)
 
         def codex_history(cancel):
-            return read_codex_history(consent_granted=True, cancel_event=cancel)
+            return read_codex_history(consent_granted=True, cancel_event=cancel, cache=cache)
+
+        claude_history.cache = cache
+        codex_history.cache = cache
 
         return {
             "claude": claude,
@@ -1221,7 +1295,13 @@ class _SourceService:
                 raise RuntimeError("service closed")
             from neuralmeter.ui.settings import update_settings
 
+            previous = dict(self.settings)
             self.settings = update_settings(updates, self.data_dir / "settings.json")
+            # Revoking one source's history consent discards only that source's cursors.
+            # Unrelated settings (theme, position, other sources) never clear anything.
+            for key, source in _HISTORY_CONSENT_SOURCES.items():
+                if previous.get(key) is True and self.settings.get(key) is not True:
+                    self.history_cache.clear(source)
             return dict(self.settings)
 
     def set_discovery_state(self, source: str, status: str, version: str | None = None) -> None:
@@ -1670,6 +1750,7 @@ class _SourceService:
             worker.thread.join()
         if self.identity_thread is not None and self.identity_thread.ident is not None:
             self.identity_thread.join()
+        self.history_cache.clear()
 
 
 LocalSourceService = _SourceService

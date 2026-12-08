@@ -21,6 +21,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
+from e2e_abort_correlation import correlated_navigation_abort
 from playwright.sync_api import Page, sync_playwright
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
@@ -305,6 +306,7 @@ class _RequestCorrelator:
             "request_started_phase": self.report.get("active_phase", "unknown"),
             "request_started_at_utc": datetime.now(UTC).isoformat(),
             "request_started_monotonic": time.monotonic(),
+            "resource_type": getattr(request, "resource_type", None),
             "response_status": None,
             "response_phase": None,
             "request_finished_phase": None,
@@ -747,12 +749,29 @@ def _instrument_page(
             if rejection["request_id"] == record["request_id"]:
                 rejection["request_finished"] = True
 
+    def navigated(frame) -> None:
+        # Main-frame navigations (reload, goto, same-document) with monotonic timestamps, so a
+        # request abort can be correlated by time with the navigation that caused it.
+        if frame != page.main_frame:
+            return
+        report.setdefault("navigation_events", []).append(
+            {
+                "context_id": context_id,
+                "page_key": id(page),
+                "url": frame.url.split("?", 1)[0][:200],
+                "monotonic": time.monotonic(),
+                "utc": datetime.now(UTC).isoformat(),
+                "phase": report.get("active_phase", "unknown"),
+            }
+        )
+
     def request_failed(request) -> None:
         record = correlator.record(request, context_id)
         phase = report.get("active_phase", "unknown")
         failure = request.failure or "unknown"
         record["request_failed_phase"] = phase
         record["request_failed_at_utc"] = datetime.now(UTC).isoformat()
+        record["request_failed_monotonic"] = time.monotonic()
         record["failure"] = failure
         event = {
             "request_id": record["request_id"],
@@ -767,6 +786,24 @@ def _instrument_page(
 
         if record["method"] == "POST" and record["path"] == "/api/consent":
             report["failed_requests"].append(event)
+            return
+
+        # Exempt only aborts correlated with a same-context document navigation that started
+        # after this snapshot request began (see scripts/e2e_abort_correlation.py).
+        documents = [item for item in report["requests"] if item.get("resource_type") == "document"]
+        document = correlated_navigation_abort(record, documents)
+        if document is not None:
+            report.setdefault("navigation_abort_candidates", []).append(
+                {
+                    **event,
+                    "correlated_document_request_id": document["request_id"],
+                    "snapshot_started_monotonic": record["request_started_monotonic"],
+                    "document_started_monotonic": document["request_started_monotonic"],
+                    "failed_monotonic": record["request_failed_monotonic"],
+                    "rule": "document request same context; snapshot started before it; "
+                    "failure within 1 s after it",
+                }
+            )
             return
 
         candidate = None
@@ -832,6 +869,7 @@ def _instrument_page(
             }
         )
 
+    page.on("framenavigated", navigated)
     if context_id not in correlator._instrumented_contexts:
         context = page.context
         context.on("request", request_seen)
@@ -930,6 +968,47 @@ def _wait_until(predicate, label: str, timeout: float = 5.0) -> None:
             return
         time.sleep(0.01)
     raise AssertionError(f"timed out waiting for {label}")
+
+
+def _assert_chart_sections(page: Page, report: dict, label: str, *, expect_series: bool) -> None:
+    """Chart sections (charts.js): SVG presence, absence != zero, tooltips, theme palette."""
+    if not expect_series:
+        for section in ("#chart-daily", "#chart-donut", "#chart-hourly", "#chart-mix"):
+            assert page.locator(f"{section} svg").count() == 0, section
+        assert "indisponível" in page.locator("#chart-daily").inner_text()
+        report["assertions"].append(
+            f"{label}: no series -> chart sections show 'indisponível', zero SVG (absence != zero)"
+        )
+        return
+    _wait_until(lambda: page.locator("#chart-daily svg.chart").count() == 1, f"{label} daily chart")
+    assert page.locator("#chart-donut svg.donut").count() == 1
+    assert page.locator("#chart-hourly svg.chart").count() == 1
+    assert page.locator("#chart-mix svg.chart").count() == 1
+    assert page.locator("#kpis .kpi").count() == 5
+    assert page.locator("#chart-daily rect.seg").count() >= 1
+    # Hours without evidence are drawn as unavailable markers, not as zero-height bars.
+    assert page.locator("#chart-hourly rect.unavailable").count() >= 1
+    tip = page.locator("#chart-hourly .chart-tip")
+    bar = page.locator("#chart-hourly rect.seg").first
+    bar.hover()
+    _wait_until(lambda: tip.is_visible(), f"{label} hover tooltip")
+    assert "tokens" in tip.inner_text()
+    page.mouse.move(0, 0)
+    bar.focus()
+    _wait_until(lambda: tip.is_visible(), f"{label} keyboard-focus tooltip")
+    page.evaluate("() => document.activeElement && document.activeElement.blur()")
+    palette = "getComputedStyle(document.documentElement).getPropertyValue('--chart-1').trim()"
+    previous_theme = page.evaluate("document.documentElement.dataset.theme")
+    page.get_by_label("Tema").select_option("graphite")
+    dark_color = page.evaluate(palette)
+    page.get_by_label("Tema").select_option("light")
+    light_color = page.evaluate(palette)
+    page.get_by_label("Tema").select_option(previous_theme)
+    assert dark_color and light_color and dark_color != light_color, (dark_color, light_color)
+    report["assertions"].append(
+        f"{label}: SVG daily/donut/hourly/mix present; KPIs 5; unavailable hours marked; "
+        "hover and keyboard-focus tooltips; chart palette changes between themes"
+    )
 
 
 def _rows(page: Page) -> dict[str, list[str]]:
@@ -1587,7 +1666,9 @@ def main(argv: list[str] | None = None) -> int:
             {
                 "source_base": report["base_commit"],
                 "fixture_mode": report["fixture_mode"],
-                "browser": "Chrome headless",
+                "browser": "Playwright-bundled Chromium headless"
+                if not os.environ.get("NM_E2E_CHANNEL")
+                else f"Chromium headless (channel={os.environ['NM_E2E_CHANNEL']})",
                 "e2e_run_id": report["run_id"],
                 "source_file_manifest_sha256": SOURCE_MANIFEST_SHA256,
                 "source_file_manifest_path": str(SOURCE_MANIFEST_PATH),
@@ -1609,8 +1690,19 @@ def main(argv: list[str] | None = None) -> int:
                 driver_process = playwright_manager._client._transport._proc
                 report["playwright_driver_pid"] = driver_process.pid
                 driver_process_handle = _open_process_wait_handle(driver_process.pid)
-                browser = playwright.chromium.launch(channel="chrome", headless=True)
-                report["browser"] = "Chrome headless"
+                # Default: Playwright-bundled Chromium (no system Chrome extensions injected).
+                # NM_E2E_CHANNEL=chrome reproduces the earlier system-Chrome run for comparison.
+                channel = os.environ.get("NM_E2E_CHANNEL") or None
+                browser = playwright.chromium.launch(
+                    channel=channel,
+                    headless=True,
+                    args=["--disable-extensions"],
+                )
+                report["browser"] = (
+                    f"Chromium headless (channel={channel})"
+                    if channel
+                    else "Playwright-bundled Chromium headless"
+                )
                 report["browser_version"] = browser.version
                 browser.on("disconnected", lambda: report.__setitem__("browser_disconnected", True))
                 browser_processes = browser.new_browser_cdp_session().send(
@@ -2256,6 +2348,7 @@ def main(argv: list[str] | None = None) -> int:
                     "2",
                 ]
                 assert call_counts["claude"] == claude_quota_reads_before_history
+                _assert_chart_sections(page, report, "Claude Code", expect_series=True)
 
                 page.get_by_label("Fonte do histórico local").select_option("codex_history")
                 codex_quota_reads_before_history = call_counts["codex"]
@@ -2324,14 +2417,16 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 assert focus_width >= 2
                 assert page.locator("#source-cards").get_attribute("aria-live") == "polite"
-                assert page.locator("table th[scope='col']").count() == 8
+                # Chart data tables (sr-only, charts.js) are separate; model table keeps 8 columns.
+                assert page.locator("#models table th[scope='col']").count() == 8
                 assert (
                     page.get_by_label("Permitir consulta de quota oficial: Claude Code").count()
                     == 1
                 )
-                assert page.locator("progress[aria-label]").count() >= 1
+                # Quota gauges are SVG rings (charts.js) with aria-label; progress meters retired.
+                assert page.locator("svg.ring[aria-label]").count() >= 1
                 report["assertions"].append(
-                    "keyboard focus/outline, live region, labelled controls, table and progress"
+                    "keyboard focus/outline, live region, labelled controls, table and quota rings"
                 )
 
                 # Identity change clears cache before delayed A callback can publish.
@@ -2394,6 +2489,7 @@ def main(argv: list[str] | None = None) -> int:
                     agy_barrier["next"] = True
                 advance_source_read_floor("antigravity_cli")
                 page.get_by_label("Fonte do histórico local").select_option("antigravity_cli")
+                _assert_chart_sections(page, report, "Antigravity", expect_series=False)
                 page.get_by_role("button", name="Atualizar autorizadas").click()
                 assert agy_barrier["entered"].wait(4), "AGY controlled read did not enter barrier"
                 page.get_by_label(
@@ -2848,6 +2944,7 @@ def main(argv: list[str] | None = None) -> int:
         f"Browser E2E: {report['status']} | assertions={len(report['assertions'])} | "
         f"screenshots={len(screenshots)} | external={report['network_external_count']} | "
         f"expected_abort={report['expected_lifecycle_abort_count']} | "
+        f"navigation_abort_candidates={len(report.get('navigation_abort_candidates', []))} | "
         f"page_errors={report['page_error_count']} | "
         f"console_warn_error={report['console_warning_or_error_count']}"
     )
