@@ -29,6 +29,8 @@ LOG_NAME = "startup-error.log"
 PREV_NAME = "startup-error.prev.log"
 MAX_LOG_BYTES = 64 * 1024
 MAX_MESSAGE_CHARS = 2000
+HEAD_CHARS = 500
+TAIL_CHARS = 1500
 
 _phase = ["process_start"]
 _fault_stream = [None]
@@ -59,7 +61,11 @@ def sanitize(text: str) -> str:
         user = ""
     if user and len(user) > 2:
         text = text.replace(user, "<user>")
-    return text[:MAX_MESSAGE_CHARS]
+    if len(text) <= MAX_MESSAGE_CHARS:
+        return text
+    # Keep the start (where the traceback begins) and the end (where the exception line is).
+    omitted = len(text) - HEAD_CHARS - TAIL_CHARS
+    return f"{text[:HEAD_CHARS]}\n... [{omitted} caracteres omitidos] ...\n{text[-TAIL_CHARS:]}"
 
 
 def log_path(data_dir: Path) -> Path:
@@ -147,6 +153,8 @@ def install(data_dir: Path) -> None:
         stream = path.open("a", encoding="utf-8")
         previous = _fault_stream[0]
         _fault_stream[0] = stream
+        # Native faults written here bypass sanitize(): this output stays local (never sent
+        # anywhere) and may contain raw frames and addresses. Python errors go through sanitize.
         faulthandler.enable(file=stream, all_threads=True)
         if previous is not None:
             previous.close()
