@@ -1,5 +1,29 @@
 # Progresso - NeuralMeter v1.0
 
+## Etapa RELEASE-0.4.0 — investigação run 3 e diagnóstico de startup (sem commit) — 2026-12-08
+- Falha única: smoke run 3 (exe `b0cb…9005`) saiu com exit 1 antes do Qt-ready; stdout/stderr 0 bytes; `owned_tree_stopped: true`. Não reproduzida: 15 runs sem intervalo + 15 com 5 s no exe `b0cb…9005` (30/30), 20/20 no exe instrumentado `0b60…27d7`, 30/30 no exe `339952…c71`. Taxa: 1 falha em 113 execuções pós-correção do harness (33 do exe `b0cb…9005` = smoke3x 3 runs com 1 falha + 15 + 15 sem falha; 20 do `0b60…27d7`; 30 do `339952…c71`; 30 do `55fc…c49c`). Conta anterior "1/51" estava errada e foi substituída. Duas falhas de harness em `smoke-evidence` e `smoke-evidence-2` são anteriores à correção de `perf_check` e ficam fora da taxa. Causa não isolada.
+- Hipóteses ranqueadas (sem prova): (1) exceção Python antes do Qt-ready engolida por `console=False` (`packaging/neuralmeter.spec:71`; pontos: `ui/app.py` `_run_shared_app`, `__main__.py` `_main`); (2) extração onefile `_MEI*` ou bloqueio do bootloader por antivírus; (3) corrida em `ui/settings.py:194-199` (`os.replace`) ou SQLite WAL (`db.py:489-490`), improvável com scratch isolado; (4) single-instance descartado (não há lock no produto).
+- Decisão do planner: release segue com log de startup; falha 1/51 registrada aqui e no corpo do PR, não nas notas (pedido do usuário).
+- `src/neuralmeter/startup_log.py`: `install` move log anterior com conteúdo para `startup-error.prev.log` (sobrescreve `.prev`) e remove log vazio; `shutdown` (atexit) desabilita faulthandler, fecha stream e remove log só se vazio; falha Python deixa traceback sanitizado. Testes `tests/test_startup_log.py` (10).
+- Gates do exe final: smoke 30/30 PASS (`final2-smoke-30`, sem `startup-error.log` nas runs); pytest `845 passed, 2 deselected`; perf marker `2 passed`; ruff check/format ok; E2E PASS (`e2e-final.log`); perf_web/perf_check `fails: []`.
+- E2E exige manifesto de snapshot (`NEURALMETER_SOURCE_SNAPSHOT_PATH/_SHA256`); primeira tentativa falhou sem variáveis. Manifesto gerado nesta sessão (`J-gates/source-manifest-final.json`, 144 arquivos de `git ls-files` + não ignorados, SHA-256 `4ccf3617…9d24`). Não é o manifesto antigo `e2e-binding-final`.
+- Veredito do supervisor `ses_daa0976c0ffeUNmXsPUbaGz0RD`: **APROVADO COM RESSALVAS**. Fase 2 liberada pelo usuário (PR dev→main, tag, GitHub Release).
+- Ressalvas registradas:
+  - `sanitize` guarda o início do traceback (limite de 2000 caracteres) → melhoria para 0.4.1.
+  - `faulthandler` não passa por `sanitize` (grava direto no arquivo local); o conteúdo é local, sem envio.
+  - Ramo `OSError` de `record_failure` sem log (falha de escrita é engolida por design).
+  - HUD nativo e instalação real do Setup não provados nesta rodada (smoke usa modo offscreen).
+  - Manifesto E2E novo `4ccf3617ae9e1766abc21f035573ff8489fce71a555dde259cae968a99559d24`, gerado nesta sessão.
+- Falha 1/113 (run 3) não reproduzida: causa não isolada. Registrada no corpo do PR, não nas notas.
+
+## Etapa RELEASE-0.4.0 — Fase 1 (preparação, sem commit) — 2026-12-08
+- Autorização do usuário: release funcional 0.4.0 (PR dev→main com merge commit, tag `v0.4.0`, GitHub Release com assets). Sem force-push, sem apagar/editar releases ou tags antigas, sem instalar o Setup na máquina.
+- Versão 0.4.0 em `pyproject.toml`, `src/neuralmeter/__init__.py`, `uv.lock` (somente a entrada do projeto). Teste de metadados atualizado; notas 0.3.0 mantidas.
+- `RELEASE_NOTES_0.4.0.md` novo (pt-BR), sem seção de ressalvas nem termos de estado de pré-lançamento; `README.md` corrige a linha do E2E para Chromium empacotado.
+- Smoke de release: a primeira execução falhou por corrida de posse em `scripts/perf_check.py` (launcher saiu durante `children()`; PIDs ficaram sem processo vivo). Correção mínima em `_record_owned_tree` + teste `tests/test_perf_check_launcher_exit.py`. Smoke repetido: `release_smoke=passed`, `owned_tree_stopped: true`, porta fechada. Mudança a revisar pelo supervisor.
+- SHA-256 (substituídos pelos finais abaixo): `NeuralMeter.exe` `b0cb288036d66385ee37e8dc34a978624398625f8719d423f98eaed63c6e9005`; `NeuralMeter-Setup-0.4.0.exe` `33e2c44cdfc994135b4bf0403321467a8f08ff706e517ea6aa5466545020daaf`.
+- SHA-256 finais (válidos para a release): `NeuralMeter.exe` `55fc3038d168ef1821e492a6c80cf49c6cff94d71fddb82892e88734f6196c49`; `NeuralMeter-Setup-0.4.0.exe` `46320475759f8e769bc9d04ca3c3ea6f5e9dea0c3a794c0aa7f6a58083686553`.
+
 ## Etapa DETECT-CHARTS-HUD-01 — CONCLUÍDA — veredito supervisor `ses_daa0976c0ffeUNmXsPUbaGz0RD`: APROVADO COM RESSALVAS — 2026-12-08
 - Rodada: auditoria inicial REPROVADA; correção 1 (única permitida) APROVADA COM RESSALVAS.
 - Ressalvas registradas:

@@ -44,7 +44,7 @@ uv run python scripts/build_exe.py --smoke
 uv run python scripts/build_installer.py [--skip-exe]
 ```
 
-`perf_web_check.py` mede USS/CPU do processo backend e latência GET loopback real; não mede latência de provider. `browser_e2e.py` usa Chrome headless + settings/transcript sintéticos temporários, sem perfil Chrome pessoal ou provider. Matriz gera 18 screenshots dos temas Grafite/Claro/Aurora nos rasters 800×600 e 1440×900, com CSS `zoom` e DPR 1/1.5/2; CSS zoom é distinto de zoom da toolbar e DPI físico. Testes browser/extension legados são N/A; E2E da UI web local é gate aplicável. Instalador gera somente Setup; ISCC ausente → exit 2 com instrução Inno Setup.
+`perf_web_check.py` mede USS/CPU do processo backend e latência GET loopback real; não mede latência de provider. `browser_e2e.py` usa Chromium headless empacotado do Playwright + settings/transcript sintéticos temporários, sem perfil Chrome pessoal ou provider. Matriz gera 18 screenshots dos temas Grafite/Claro/Aurora nos rasters 800×600 e 1440×900, com CSS `zoom` e DPR 1/1.5/2; CSS zoom é distinto de zoom da toolbar e DPI físico. Testes browser/extension legados são N/A; E2E da UI web local é gate aplicável. Instalador gera somente Setup; ISCC ausente → exit 2 com instrução Inno Setup.
 
 ## Escopo e limitações
 

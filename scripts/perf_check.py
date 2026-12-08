@@ -135,14 +135,20 @@ def _record_owned_tree(launcher, records: dict, psutil_module) -> None:
     pinned_root = records.get(root_pid)
     if pinned_root is not None and pinned_root[0] != root_created_at:
         return
+    root_was_pinned = pinned_root is not None
     records.setdefault(root_pid, (root_created_at, root))
 
     try:
         children = root.children(recursive=True)
-    except psutil_module.NoSuchProcess as exc:
+    except psutil_module.NoSuchProcess:
+        # Root exited during enumeration. Only a root pinned by an earlier call (same identity,
+        # so it was observed live before) is treated as a normal shutdown: the earlier records
+        # are still verified by _active_owned. A root first seen in this call stays unknown.
+        if root_was_pinned:
+            return
         raise OwnedTreeUnknownError(
             root_pid, "launcher disappeared during child enumeration"
-        ) from exc
+        ) from None
     except Exception as exc:
         raise OwnedTreeUnknownError(root_pid, "child enumeration") from exc
 

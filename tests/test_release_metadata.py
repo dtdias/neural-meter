@@ -73,28 +73,28 @@ def test_release_metadata_versions_match_source_and_lock() -> None:
     )
     version = project["project"]["version"]
 
-    assert version == "0.3.0"
+    assert version == "0.4.0"
     assert f'__version__ = "{version}"' in source_version
     assert editable["version"] == version
 
 
-def test_release_notes_mark_candidate_and_unpublished_artifacts() -> None:
-    notes = (ROOT / "RELEASE_NOTES_0.3.0.md").read_text(encoding="utf-8")
+def test_release_notes_0_4_0_are_functional_and_complete() -> None:
+    notes = (ROOT / "RELEASE_NOTES_0.4.0.md").read_text(encoding="utf-8")
 
-    assert "NeuralMeter 0.3.0" in notes
-    assert "Ainda não foi publicada" in notes
-    assert "Não são Release assets" in notes
-    assert "Nenhuma tag ou publicação automática" in notes
-    assert "Extensão de navegador e coleta de conversas/browser não fazem parte" in notes
-    assert "O app não solicita login nem inicia refresh OAuth" in notes
-    assert (
-        "agy usage`, após ação explícita, pode renovar OAuth ou escrever configuração internamente"
-        in notes
-    )
-    assert "Dois crashes Qt `0xC0000374` foram observados sem causa isolada" in notes
-    assert "Trinta ciclos no mesmo processo e trinta isolados são amostra limitada" in notes
-    assert "Inicialização com settings reais não foi validada nesta etapa" in notes
-    assert "Setup foi compilado, mas não instalado, e não possui assinatura digital" in notes
+    assert notes.startswith("# NeuralMeter 0.4.0")
+    for required in (
+        "NeuralMeter-Setup-0.4.0.exe",
+        "NeuralMeter.exe",
+        "SHA-256",
+        "Instalação",
+        "Requisitos",
+        "Dashboard",
+        "HUD",
+    ):
+        assert required in notes, required
+    # Functional release notes: no status labels that would mark the build as a candidate.
+    for banned in ("experimental", "beta", "prévia", "candidata", "não foi publicada"):
+        assert banned not in notes.casefold(), banned
 
 
 def test_windows_workflow_has_only_read_only_dev_ci_artifacts() -> None:
