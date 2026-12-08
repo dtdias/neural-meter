@@ -1,191 +1,59 @@
-<p align="center">
-  <a href="./README.md">Português</a> &nbsp;|&nbsp; <strong>English</strong>
-</p>
+# NeuralMeter
 
-<p align="center">
-  <img src="docs/assets/readme-hero-en.svg" alt="NeuralMeter: local monitor for Claude and ChatGPT 5-hour and weekly limits" width="100%" />
-</p>
+Local web dashboard for read-only CLI data from **Claude Code**, **Codex CLI**, and opt-in **Antigravity CLI** history. It serves only on `127.0.0.1`; it does not monitor browsers, send prompts, or initiate inference.
 
-<p align="center">
-  <strong>See your limits before you hit them.</strong><br />
-  A local monitor for Claude and ChatGPT 5-hour and weekly limits that spends no tokens.
-</p>
+## Local dashboard
 
-<p align="center">
-  <img src="https://img.shields.io/badge/platform-Windows-0078D6?logo=windows&logoColor=white" alt="Windows" />
-  <img src="https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white" alt="Python 3.13" />
-  <img src="https://img.shields.io/badge/PySide6-HUD-41cd52?logo=qt&logoColor=white" alt="PySide6" />
-  <img src="https://img.shields.io/badge/Manifest-V3-4285F4?logo=googlechrome&logoColor=white" alt="Manifest V3" />
-  <img src="https://img.shields.io/badge/Zero-token-111827" alt="Zero token" />
-  <img src="https://img.shields.io/badge/Language-English-164e63" alt="English" />
-  <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT license" />
-</p>
+1. Start `uv run neuralmeter`; open `http://127.0.0.1:8766/` (or URL printed by app).
+2. Dashboard discovery does not enable collection. Explicitly opt in per source before read-only collection.
+3. Consent, installation, authentication, and quota availability are distinct. Disconnect stops collection and clears displayed source data. Theme and period selection are visual preferences only.
+4. Manual refresh respects per-source minimum read interval and provider `Retry-After`; rejected requests distinguish cooldown from missing opt-in.
+5. Antigravity CLI history is local usage data, not official Gemini quota. Unknown or expired quota/reset remains unknown, never `0%`.
 
-<p align="center">
-  <a href="https://github.com/dtdias/neural-meter/releases/latest"><img src="https://img.shields.io/badge/Download%20installer-Windows-2ea44f?style=for-the-badge&logo=windows" alt="Download installer" /></a>
-</p>
+CLI readers use bounded, read-only methods. No login/refresh, setup automation, browser collection, port scanning, config/transcript edits, or interference with other processes. No Gemini CLI or ChatGPT Web source.
 
-<p align="center">
-  <a href="https://github.com/dtdias/neural-meter/releases/latest/download/NeuralMeter-Setup.exe">Download installer</a>
-  &nbsp;·&nbsp;
-  <a href="#quick-start">Quick start</a>
-  &nbsp;·&nbsp;
-  <a href="#architecture">Architecture</a>
-  &nbsp;·&nbsp;
-  <a href="#quotas-and-calculation">Quotas and calculation</a>
-</p>
+Installation, consent, and quota availability are distinct states. Detecting an executable does not confirm quota availability. Claude may require compatible OAuth subscription auth; API-key/third-party auth may not expose subscription quotas. Codex and Antigravity may report unavailable session/service or incompatible response shape. Quota snapshots stay in memory; credentials, raw identity, and percentages are not persisted.
 
-> NeuralMeter needs no login, account or cloud. Data stays 100% local, the app listens only on loopback (`127.0.0.1:8765`) and the text of your prompts is never stored.
+## Privacy and data
 
-## Why it exists
+- No AI website connection, extension, WebSocket, or prompt capture.
+- HTTP server binds only to loopback; no LAN access.
+- Quota queries run only after explicit persistent per-source consent.
+- Credentials are not copied to settings, logs, HUD, or SQLite.
+- Existing SQLite history and settings are preserved during CLI-only migration; startup removes no user data.
+- Provider requests occur only after source-specific opt-in; Antigravity history reader accesses only allowlisted local transcript roots/layouts and does not persist transcript contents.
 
-Claude and ChatGPT plans have 5-hour windows and weekly limits that only become visible once you are already blocked. NeuralMeter keeps an always-visible HUD on Windows showing how much of each window is already used, so you can plan your work before being interrupted.
+## Install
 
-The numbers are **estimates**, not a guarantee of the official limits. Providers do not publish the exact rules; the app computes from what the extension passively observes and recalibrates when the server reports the real reset or when a block happens.
+Run from source with `uv sync` then `uv run neuralmeter`. No installer/release status implied by this guide. Any installer may be unsigned; Windows may display a security warning.
 
-Claude quota snapshots are experimental: route/schema lack validated browser capture. Account scope uses local HMAC; HUD requires exactly one confirmed Claude tab and unambiguous identity. Zero/multiple tabs, ambiguous identities or offline extension force estimated fallback. A switch without another quota response is not detectable. ChatGPT remains estimated; Codex quota is not treated as ChatGPT web quota.
+Uninstall via Windows Settings → Apps → NeuralMeter. Data under `%LOCALAPPDATA%\NeuralMeter` remains; delete manually only if you want to remove local data.
 
-## What it delivers
+## Development
 
-| Capture | Calculate | Show |
-| --- | --- | --- |
-| A passive extension (Manifest V3) reads headers, streams and session GETs on claude.ai and chatgpt.com, never sending prompts. | 5-hour and 7-day windows with context weighting for Claude, per-model expiry for ChatGPT, and auto-calibration. | An always-on-top HUD, a tray icon and a Windows toast when the 5-hour quota renews. |
-
-### Flow
-
-```mermaid
-flowchart LR
-  A["claude.ai / chatgpt.com tab"] --> B["Extension reads passively"]
-  B --> C["Local WebSocket 127.0.0.1:8765"]
-  C --> D[("SQLite")]
-  D --> E["Window engine 5h / 7d"]
-  E --> F["HUD and tray"]
-  F --> G["Toast on 5h renewal"]
-```
-
-### Included capabilities
-
-- Frameless, always-on-top HUD with snapping to screen edges.
-- Expanded mode per provider (5-hour window and weekly usage) and compact mode (pill with 5-hour bar and `N% left`).
-- Usage colors: green below 70%, yellow 70 to 89%, red at 90% or above, or when blocked.
-- Opacity from 20 to 100% and click-through.
-- System tray with show/hide, manual limits and start with Windows.
-- Windows toast when the 5-hour quota renews.
-- Private mode with hashed conversation IDs and configurable retention; clear history from the tray.
-- Auto-calibration: when a real block is detected, it pins 100%, stores the reset time and adjusts the ceiling.
-- ChatGPT tracked per model; Claude weighted by the conversation's accumulated context.
-- 5h/7d windows persisted in SQLite: restarting the app does not reset them.
-
-## Architecture
-
-```mermaid
-flowchart TD
-  P["page_hook.js (MAIN world)"] --> B["bridge.js"]
-  B --> S["service worker background.js"]
-  S --> W["WebSocket 127.0.0.1:8765"]
-  W --> H["server: handler"]
-  H --> D[("SQLite")]
-  D --> E["engine: windows and calibration"]
-  E --> U["ui: PySide6 HUD and tray"]
-```
-
-The extension (`extension/src`) injects `page_hook.js` into the page context, forwards captures through `bridge.js` to the service worker (`background.js`), which sends them over the WebSocket. In the app (`src/neuralmeter`), `server/` receives and validates messages, `db.py` persists to SQLite, `engine/` computes the windows (Claude, ChatGPT, weekly, weighting and calibration) and `ui/` renders the HUD, tray and notices in PySide6. `privacy.py` and `config.py` handle privacy and configuration.
-
-## Quotas and calculation
-
-- **Claude**: the 5-hour window starts at the first message and ends at the official reset when the server reports it. Each message is weighted by the conversation's accumulated context, since history is resent every turn.
-- **ChatGPT**: each message expires individually, per model, with a default 3h window (5h configurable).
-- **Weekly**: usage accumulated over a 7-day window.
-- **Default ceilings**: 45 units for the 5-hour window and 500 for the weekly one; both editable from the tray.
-- **ASSUMPTIONS (PREMISSAs)**: without a real capture (HAR), ceilings and per-model quotas are estimated values until real blocks calibrate the app.
-
-```mermaid
-flowchart LR
-  A["Block detected (banner or JSON)"] --> B["Usage pinned at 100%"]
-  B --> C["Official reset time saved"]
-  C --> D["Ceiling recalibrated"]
-  D --> E["Next windows use the new ceiling"]
-```
-
-## Stack
-
-| Layer | Choice |
-| --- | --- |
-| Interface | PySide6 (frameless HUD, tray, toast) |
-| Communication | `websockets` on loopback (`127.0.0.1:8765`) |
-| Persistence | Native `sqlite3` in WAL mode |
-| Extension | Plain JavaScript, Manifest V3, no build step |
-| Packaging | PyInstaller onefile and Inno Setup 6 installer |
-| Manager | `uv` with Python 3.13 |
-
-## Quick start
-
-### Installation (user)
-
-1. Download and run `NeuralMeter-Setup.exe` from the [Release](https://github.com/dtdias/neural-meter/releases/latest). Setup is per-user, in `%LOCALAPPDATA%\Programs\NeuralMeter`, **no admin needed**. Optional tasks: desktop shortcut and start with Windows.
-   - The installer is **not signed**: SmartScreen may warn ("Windows protected your PC"). Click **More info** and then **Run anyway**.
-2. Install the **NeuralMeter Bridge** extension (Chrome, Edge, Brave or Opera):
-   1. Download `NeuralMeter-Bridge-<version>.zip` from the Release and unzip it into a permanent folder.
-   2. Open `chrome://extensions` (or `edge://extensions`) and turn on **Developer mode**.
-   3. Click **Load unpacked** and select the unzipped folder.
-3. Open NeuralMeter and use claude.ai / chatgpt.com as usual.
-
-To uninstall: Windows Settings, Apps, NeuralMeter. Data in `%LOCALAPPDATA%\NeuralMeter` is kept; delete the folder to remove everything.
-
-### Development
-
-Python through [`uv`](https://docs.astral.sh/uv/) (3.13).
+Requires Windows, Python 3.12+ (`uv`/Python 3.13 configured). Node is not required.
 
 ```powershell
-uv sync                                  # dependencies
-uv run neuralmeter                       # run the app
-uv run neuralmeter --server-only         # WS server only, no UI (Ctrl+C to stop)
+uv sync
+uv run neuralmeter
+uv run neuralmeter --self-test
+uv run ruff check .
+uv run ruff format --check .
+uv run pytest
+uv run python scripts/perf_web_check.py --json
+uv run --with playwright python scripts/browser_e2e.py
+uv run python scripts/build_exe.py --smoke
+uv run python scripts/build_installer.py [--skip-exe]
 ```
 
-## Quality
+`perf_web_check.py` measures backend USS/CPU and loopback GET latency, not provider latency. `browser_e2e.py` uses synthetic temporary settings/transcript fixtures with headless Chrome, never the personal Chrome profile or real providers. Its 18-image matrix covers Graphite/Light/Aurora at 800×600 and 1440×900 target rasters with CSS `zoom` and DPR 1/1.5/2; CSS zoom is distinct from browser-toolbar zoom and physical DPI. Legacy browser/extension tests are N/A; local web UI E2E remains an applicable gate. Installer creates Setup only; missing ISCC exits 2 with manual Inno Setup installation guidance.
 
-```powershell
-uv run pytest                                          # app tests
-uv run ruff check .                                    # lint
-uv run ruff format --check .                           # formatting
-cd extension; npm test                                 # extension tests
-uv run python scripts/perf_check.py                    # RNF01/RNF02 (port 8765 free, ~45 s)
-uv run python scripts/build_exe.py --smoke             # dist/NeuralMeter.exe + smoke
-uv run python scripts/build_installer.py [--skip-exe]  # installer + extension zip
-```
+## Scope and limitations
 
-Tests cover the window engine and calibration, the database and privacy, the protocol and WebSocket server, the view-model and HUD logic, and in the extension the Claude/ChatGPT captures, the SSE parser, the WebSocket client and the manifest. The installer requires Inno Setup 6 (`winget install --id JRSoftware.InnoSetup -e --scope user`); outputs go to `dist/`.
+- Claude Code: OAuth quota depends on compatible existing local auth; auth state is not quota confirmation.
+- Codex CLI: quotas returned by official app-server; not ChatGPT Web.
+- Antigravity CLI: bounded, consented local-history counts; official Gemini quota remains unknown.
+- Missing, expired, or incompatible limits/resets remain unknown; never infer `0%`.
+ - Perf latency gate measures local backend/loopback HTTP only, not real provider response or browser rendering.
 
-## Privacy and operation
-
-- All data stays local, in SQLite inside your Windows profile.
-- By default only character/token counts and metadata are stored; the prompt text is never written.
-- The WebSocket listens only on `127.0.0.1` and accepts only `chrome-extension://` origins.
-- No login, proxy or CAPTCHA bypass; no request to claude.ai/chatgpt.com is made outside the browser, and the extension never sends prompts.
-- In private mode, conversation IDs are stored as hashes with a local salt.
-- Clearing history is a tray action.
-
-## Documentation
-
-- [`prd.md`](prd.md): requirements and roadmap (Portuguese).
-- [`progress.md`](progress.md): execution state and decisions (Portuguese).
-- [`AGENTS.md`](AGENTS.md): operational rules and repository commands.
-- [`extension/README.md`](extension/README.md): NeuralMeter Bridge extension.
-- [`packaging/neuralmeter.iss`](packaging/neuralmeter.iss): Inno Setup installer script.
-- [`scripts/build_installer.py`](scripts/build_installer.py): installer and extension zip generation.
-- [`scripts/build_exe.py`](scripts/build_exe.py): PyInstaller executable build.
-- [`scripts/perf_check.py`](scripts/perf_check.py): RAM, CPU and latency measurement.
-
-## Scope notes
-
-- Not an official Anthropic or OpenAI tool; values are estimates.
-- Send and limit captures rely on **assumptions** (no real HAR) until validated.
-- Latency from sending in the browser to the HUD was not measured; only the WebSocket-to-HUD leg and the app's resource usage.
-- The installer and executable are not signed.
-- Windows and Chromium browsers only; no Firefox and no MSI.
-
----
-
-Built so you can see the limit before it shows up as a block.
-
-Developed by **Daniel Trajano Dias** · [`@dtdias`](https://github.com/dtdias)
+Requirements and historical decisions: [`prd.md`](prd.md); progress: [`progress.md`](progress.md); development instructions: [`AGENTS.md`](AGENTS.md).

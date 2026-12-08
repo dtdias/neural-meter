@@ -1,51 +1,84 @@
-"""Janela HUD frameless always-on-top."""
+"""CLI-only always-on-top HUD and visible connection entry point."""
 
-import logging
+import math
 from collections.abc import Callable
-from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
-from PySide6.QtCore import QObject, QPoint, Qt, QTimer, Signal, Slot
-from PySide6.QtGui import QColor, QGuiApplication, QPainter
+from PySide6.QtCore import QObject, QPoint, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import (
+    QColor,
+    QGuiApplication,
+    QLinearGradient,
+    QPainter,
+    QPen,
+    QTextDocument,
+)
 from PySide6.QtWidgets import (
+    QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
-    QProgressBar,
+    QPushButton,
+    QScrollArea,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
 
-from neuralmeter.ui.renewal import RenewalTracker
-from neuralmeter.ui.settings import clamp_opacity
-from neuralmeter.ui.snap import anchor_resize, clamp_to_screens, pick_screen, snap_to_edges
-from neuralmeter.ui.view_model import (
-    LEVEL_COLORS,
-    NO_DATA,
-    ConnState,
-    ProviderView,
-    apply_conn_update,
-    conn_label,
-    format_countdown,
-    level_for_percent,
-    model_quota_label,
-    resolve_model_quotas,
+from neuralmeter.ui.hud_theme import (
+    RADIUS_CARD,
+    RADIUS_INNER,
+    TOKENS,
+    RingGauge,
+    Sparkline,
+    has_history_trend,
+    hud_stylesheet,
+    icon,
 )
+from neuralmeter.ui.settings import (
+    SettingsFileError,
+    clamp_opacity,
+    normalize_hud_position,
+    parse_quota_visibility,
+)
+from neuralmeter.ui.snap import anchor_resize, clamp_to_screens, pick_screen, snap_to_edges
+from neuralmeter.ui.view_model import format_countdown
 
-log = logging.getLogger(__name__)
-
-EXPANDED_SIZE = (380, 210)
-HUD_SIZE = EXPANDED_SIZE
-COMPACT_SIZE = (300, 116)
+EXPANDED_MIN_WIDTH = 720
+COMPACT_MIN_WIDTH = 500
+# Floor for one provider card: ring gauge, reset text and margins must stay readable.
+CARD_MIN_WIDTH = 200
 LEAVE_DELAY_MS = 600
 
-# Placeholders (cor, letra); icones vetoriais ficam para o empacotamento.
-MARKERS = {"claude": ("#d97757", "C"), "chatgpt": ("#10a37f", "G")}
+
+def _valid_quota_value(percent, reset_at, reset_state, observed_at, now) -> bool:
+    if (
+        isinstance(percent, bool)
+        or not isinstance(percent, int | float)
+        or not math.isfinite(percent)
+        or not 0 <= percent <= 100
+    ):
+        return False
+    if isinstance(reset_at, datetime):
+        return reset_at.tzinfo is not None and reset_at > now
+    if percent != 0 or reset_at is not None or reset_state != "absent":
+        return False
+    if (
+        not isinstance(observed_at, datetime)
+        or observed_at.tzinfo is None
+        or not isinstance(now, datetime)
+        or now.tzinfo is None
+    ):
+        return False
+    try:
+        age = now.astimezone(UTC) - observed_at.astimezone(UTC)
+    except (OverflowError, TypeError, ValueError):
+        return False
+    return timedelta(0) <= age <= timedelta(seconds=120)
 
 
 class UpdateBridge(QObject):
-    """Ponte thread-safe: o servidor WS chama emit_update; a UI recebe via sinal queued."""
+    """Thread-safe Qt signal bridge for CLI collector results."""
 
     updated = Signal(str, dict)
 
@@ -53,151 +86,193 @@ class UpdateBridge(QObject):
         self.updated.emit(kind, payload)
 
 
-def _areas() -> list[tuple[int, int, int, int]]:
-    out = []
-    for s in QGuiApplication.screens():
-        g = s.availableGeometry()
-        out.append((g.x(), g.y(), g.width(), g.height()))
-    return out
+class _QuotaRow(QWidget):
+    """Expanded quota window: title/value on top, ring gauge and reset underneath."""
 
-
-class ProviderRow(QWidget):
-    """Linha de um provedor: nome, último modelo, barra 5h e barra semanal."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.name_label = QLabel("")
-        self.name_label.setStyleSheet("color: #f2f2f2; font-weight: bold; font-size: 12px;")
-        self.model_label = QLabel(NO_DATA)
-        self.model_label.setStyleSheet("color: #a0a0a0; font-size: 10px;")
-        self.model_label.setAlignment(Qt.AlignmentFlag.AlignRight)
-        self.bar_5h = self._make_bar()
-        self.text_5h = self._make_text()
-        self.bar_week = self._make_bar()
-        self.text_week = self._make_text()
-
-        head = QHBoxLayout()
-        head.addWidget(self.name_label)
-        head.addWidget(self.model_label, 1)
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(8)
-        grid.setVerticalSpacing(2)
-        for i, (tag, bar, text) in enumerate(
-            (("5h", self.bar_5h, self.text_5h), ("sem", self.bar_week, self.text_week))
-        ):
-            lbl = QLabel(tag)
-            lbl.setStyleSheet("color: #a0a0a0; font-size: 10px;")
-            grid.addWidget(lbl, i, 0)
-            grid.addWidget(bar, i, 1)
-            grid.addWidget(text, i, 2)
-        grid.setColumnStretch(1, 1)
+    def __init__(self, title: str, parent=None):
+        super().__init__(parent)
+        self.title = QLabel(title)
+        self.title.setWordWrap(True)
+        self.value = QLabel("Indisponível")
+        self.value.setWordWrap(True)
+        self.reset = QLabel("Reset desconhecido")
+        self.reset.setWordWrap(True)
+        self.reset.setStyleSheet(f"color:{TOKENS['muted']};font-size:8pt;")
+        self.progress = RingGauge(44)
+        self.progress.setAccessibleName(title)
+        self.track = QFrame()
+        self.track.setFixedSize(44, 44)
+        self.track.setStyleSheet(
+            f"QFrame {{ border:2px dashed {TOKENS['unknown']}; border-radius:22px; }}"
+        )
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.addWidget(self.title, 1)
+        top.addWidget(self.value)
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(10)
+        body.addWidget(self.reset, 1)
+        body.addWidget(self.progress)
+        body.addWidget(self.track)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(2)
-        layout.addLayout(head)
-        layout.addLayout(grid)
+        layout.setContentsMargins(0, 0, 0, 2)
+        layout.setSpacing(6)
+        layout.addLayout(top)
+        layout.addLayout(body)
+        self.setStyleSheet(f"QLabel {{ color:{TOKENS['text_soft']}; font-size:9pt; }}")
 
-    @staticmethod
-    def _make_bar() -> QProgressBar:
-        bar = QProgressBar()
-        bar.setRange(0, 100)
-        bar.setTextVisible(False)
-        bar.setFixedHeight(8)
-        return bar
-
-    @staticmethod
-    def _make_text() -> QLabel:
-        lbl = QLabel("")
-        lbl.setStyleSheet("color: #d0d0d0; font-size: 10px;")
-        lbl.setMinimumWidth(170)
-        return lbl
-
-    @staticmethod
-    def _style(bar: QProgressBar, level: str) -> None:
-        bar.setStyleSheet(
-            "QProgressBar{background:#3a3a42;border:none;border-radius:4px;}"
-            f"QProgressBar::chunk{{background:{LEVEL_COLORS[level]};border-radius:4px;}}"
+    def update_value(
+        self,
+        title: str,
+        percent,
+        reset_at,
+        clock,
+        tooltip: str | None = None,
+        *,
+        reset_state: str = "unknown",
+        observed_at=None,
+    ) -> None:
+        self.title.setText(title)
+        self.title.setToolTip(tooltip or title)
+        valid = _valid_quota_value(percent, reset_at, reset_state, observed_at, clock())
+        self.progress.setAccessibleName(
+            f"{title}: {percent:g}% usado" if valid else f"{title}: indisponível"
+        )
+        self.progress.setVisible(valid)
+        self.track.setVisible(not valid)
+        if valid:
+            self.progress.setValue(round(percent))
+            self.value.setText(f"{percent:g}% usado")
+        else:
+            self.value.setText("Indisponível")
+        self.reset.setText(
+            f"Reset {format_countdown(reset_at, clock())}"
+            if valid and isinstance(reset_at, datetime)
+            else "Reset desconhecido"
         )
 
-    def render(self, view: ProviderView, now: datetime) -> None:
-        self.name_label.setText(view.label)
-        self.model_label.setText(view.model_quota or view.last_model)
-        if view.model_quota:
-            self.model_label.setToolTip(
-                f"{view.model_quota}; último modelo observado: {view.last_model}"
-            )
-        for bar, text, pct, level, reset in (
-            (self.bar_5h, self.text_5h, view.pct_5h, view.level_5h, view.reset_5h),
-            (self.bar_week, self.text_week, view.pct_week, view.level_week, view.reset_week),
-        ):
-            bar.setValue(round(pct))
-            self._style(bar, level)
-            source = view.source_5h if bar is self.bar_5h else view.source_week
-            reset_source = view.reset_source_5h if bar is self.bar_5h else view.reset_source_week
-            reset_label = (
-                f"reset estimado (fonte omitiu): {format_countdown(reset, now)}"
-                if reset_source == "não informado pela fonte"
-                else f"reset {reset_source}: {format_countdown(reset, now)}"
-            )
-            text.setText(f"{round(pct)}% · {source}\n{reset_label}")
 
-
-class CompactRow(QWidget):
-    """Linha da pilula: marcador do provedor, barra 5h e 'restam N%'."""
-
-    def __init__(self, provider: str) -> None:
-        super().__init__()
-        color, letter = MARKERS.get(provider, ("#888888", "?"))
-        self.marker = QLabel(letter)
-        self.marker.setFixedSize(14, 14)
-        self.marker.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.marker.setStyleSheet(
-            f"background:{color};color:white;font-size:9px;font-weight:bold;border-radius:7px;"
+class _CompactQuotaRow(QWidget):
+    def __init__(self, title: str, parent=None):
+        super().__init__(parent)
+        self.title = QLabel(title)
+        self.title.setMinimumWidth(50)
+        self.title.setWordWrap(True)
+        self.value = QLabel("Indisponível")
+        self.value.setMinimumWidth(50)
+        self.reset = QLabel("Reset desconhecido")
+        self.reset.setMinimumWidth(80)
+        self.reset.setStyleSheet("color:#aeb9c8;font-size:7pt;")
+        self.progress = RingGauge(24)
+        self.track = QFrame()
+        self.track.setFixedSize(24, 24)
+        self.track.setStyleSheet(
+            f"QFrame {{ border:2px dashed {TOKENS['unknown']}; border-radius:12px; }}"
         )
-        self.bar = QProgressBar()
-        self.bar.setRange(0, 100)
-        self.bar.setTextVisible(False)
-        self.bar.setFixedHeight(6)
-        self.text = QLabel("")
-        self.text.setStyleSheet("color: #d0d0d0; font-size: 10px;")
-        self.text.setMinimumWidth(150)
-        self.text.setWordWrap(True)
+        self.title.setStyleSheet(f"color:{TOKENS['text']};font-size:8pt;")
+        self.value.setStyleSheet(f"color:{TOKENS['text']};font-size:8pt;font-weight:600;")
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
-        layout.addWidget(self.marker)
-        layout.addWidget(self.bar, 1)
-        layout.addWidget(self.text)
+        layout.addWidget(self.title, 1)
+        layout.addWidget(self.progress)
+        layout.addWidget(self.track)
+        layout.addWidget(self.value)
+        layout.addWidget(self.reset)
+        self.update_value(title, None, None, lambda: datetime.now(UTC))
 
-    def render(self, view: ProviderView, now: datetime) -> None:
-        self.bar.setValue(round(view.pct_5h))
-        ProviderRow._style(self.bar, view.level_5h)
-        source = view.source_5h.capitalize()
-        reset_source = view.reset_source_5h
-        reset_info = (
-            f"reset estimado (fonte omitiu): {format_countdown(view.reset_5h, now)}"
-            if reset_source == "não informado pela fonte"
-            else f"reset {reset_source}: {format_countdown(view.reset_5h, now)}"
+    def update_value(
+        self,
+        title: str,
+        percent,
+        reset_at,
+        clock,
+        tooltip: str | None = None,
+        *,
+        reset_state: str = "unknown",
+        observed_at=None,
+    ) -> None:
+        valid = _valid_quota_value(percent, reset_at, reset_state, observed_at, clock())
+        self.title.setText(title)
+        self.title.setToolTip(tooltip or title)
+        self.progress.setAccessibleName(
+            f"{title}: {percent:g}% usado" if valid else f"{title}: quota desconhecida"
         )
-        state_label = "Bloqueado · " if view.rate_limited else ""
-        self.text.setText(f"{state_label}{source}\n{round(view.pct_5h)}% usado · {reset_info}")
-        self.setToolTip("; ".join(part for part in (view.model_quota,) if part))
+        self.progress.setVisible(valid)
+        self.track.setVisible(not valid)
+        self.progress.setValue(round(percent) if valid else 0)
+        self.value.setText(f"{percent:g}%" if valid else "Indisponível")
+        self.reset.setText(
+            f"Reset {format_countdown(reset_at, clock())}"
+            if valid and isinstance(reset_at, datetime)
+            else "Reset desconhecido"
+        )
+        self.setToolTip(
+            f"{title}: {percent:g}% usado; reset {format_countdown(reset_at, clock())}"
+            if valid and isinstance(reset_at, datetime)
+            else f"{title}: {percent:g}% usado; reset desconhecido"
+            if valid
+            else f"{title}: quota desconhecida; reset desconhecido"
+        )
 
 
-def _default_loader(now: datetime) -> dict:
-    return {}
+def _areas() -> list[tuple[int, int, int, int]]:
+    return [
+        (
+            screen.availableGeometry().x(),
+            screen.availableGeometry().y(),
+            screen.availableGeometry().width(),
+            screen.availableGeometry().height(),
+        )
+        for screen in QGuiApplication.screens()
+    ]
+
+
+def _history_summary(name: str, history: object, *, codex: bool = False) -> str | None:
+    if not isinstance(history, dict):
+        return None
+    if history.get("consent") is not True:
+        return f"{name}: histórico local desativado"
+    status = history.get("status")
+    labels = {
+        "available": "disponível",
+        "partial": "parcial",
+        "no_local_data": "sem registros compatíveis",
+        "request_failed": "leitura indisponível",
+        "unknown": "aguardando leitura",
+    }
+    text = f"{name}: {labels.get(status, 'estado desconhecido')}"
+    totals = history.get("totals")
+    if status in {"available", "partial"} and isinstance(totals, dict):
+
+        def count(value):
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                return f"{value:,}".replace(",", ".")
+            return "—"
+
+        semantics = (
+            " (entrada inclui cache; saída inclui raciocínio)" if codex else " (entrada sem cache)"
+        )
+        text += (
+            f" · entrada {count(totals.get('input_tokens'))}"
+            f" · saída {count(totals.get('output_tokens'))}{semantics}"
+        )
+    if history.get("coverage_partial") is True and status != "partial":
+        text += " · cobertura parcial"
+    return text
 
 
 class HudWindow(QWidget):
     opacity_changed = Signal(int)
     click_through_changed = Signal(bool)
     compact_changed = Signal(bool)
+    request_quota_visibility = Signal()
     renewed = Signal(str)
 
     def __init__(
         self,
         on_moved: Callable[[int, int], None] | None = None,
-        view_loader: Callable[[datetime], dict] | None = None,
         clock: Callable[[], datetime] | None = None,
         compact: bool = False,
         on_compact_changed: Callable[[bool], None] | None = None,
@@ -206,24 +281,38 @@ class HudWindow(QWidget):
     ) -> None:
         super().__init__()
         self.on_moved = on_moved
-        self._view_loader = view_loader or _default_loader
         self._clock = clock or (lambda: datetime.now(UTC))
         self._drag_offset: QPoint | None = None
-        self._views: dict[str, ProviderView] = {}
-        self._conn = ConnState()
-        self._renewal = RenewalTracker()
-        self._renewal_source: dict[str, tuple[str, ...]] = {}
-        self._renewal_armed: set[str] = set()
-        self._renewal_invalidated_at: dict[str, datetime] = {}
-        self.compact = compact
+        self._manage_callback: Callable[[], None] | None = None
+        self._dashboard_callback: Callable[[], None] | None = None
+        self._source_has_data = {
+            "claude": False,
+            "codex": False,
+            "antigravity": False,
+        }
+        self._selection_active = False
+        self._status_layout_pending = False
+        self._quota_visibility = {
+            "claude_cli_5h": True,
+            "claude_cli_weekly": True,
+            "codex_cli_primary": True,
+            "codex_cli_secondary": True,
+            "antigravity": True,
+        }
+        self.compact = bool(compact)
         self.on_compact_changed = on_compact_changed
         self._hover_expanded = False
         self.opacity = clamp_opacity(opacity)
         self.click_through = bool(click_through)
-        self._leave_timer = QTimer(self)
-        self._leave_timer.setSingleShot(True)
-        self._leave_timer.setInterval(LEAVE_DELAY_MS)
-        self._leave_timer.timeout.connect(self._on_leave_timeout)
+        self._payloads = {
+            "claude": {"status": "not_connected"},
+            "codex": {"status": "not_connected"},
+            "antigravity": {"status": "not_connected"},
+            "antigravity_cli": {"status": "unknown"},
+        }
+        self._codex_payload = self._payloads["codex"]
+        self._codex_observed_at = None
+
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
@@ -233,321 +322,948 @@ class HudWindow(QWidget):
             self.setWindowFlag(Qt.WindowType.WindowTransparentForInput, True)
         self.setWindowOpacity(self.opacity / 100)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setStyleSheet(hud_stylesheet())
+
+        self._leave_timer = QTimer(self)
+        self._leave_timer.setSingleShot(True)
+        self._leave_timer.setInterval(LEAVE_DELAY_MS)
+        self._leave_timer.timeout.connect(self._on_leave_timeout)
 
         self.title_label = QLabel("NeuralMeter")
-        self.title_label.setStyleSheet("color: #f2f2f2; font-weight: bold; font-size: 13px;")
-        self.status_label = QLabel(conn_label(self._conn))
-        self.status_label.setStyleSheet("color: #a0a0a0; font-size: 11px;")
+        self.title_label.setStyleSheet("color:#f2f2f2;font-weight:bold;font-size:13pt;")
+        self.status_label = QLabel("0 de 3 IAs conectadas")
+        self.status_label.setStyleSheet("color:#bdc7d3;font-size:9pt;")
         self.status_label.setAlignment(Qt.AlignmentFlag.AlignRight)
+        self.dashboard_button = QPushButton("Abrir Dashboard")
+        self.dashboard_button.setAccessibleName("Abrir Dashboard local")
+        self.dashboard_button.setEnabled(False)
+        self.dashboard_button.setToolTip("Dashboard indisponível")
+        self.dashboard_button.clicked.connect(self.open_dashboard)
+        self.manage_button = QPushButton("Gerenciar conexões")
+        self.manage_button.setAccessibleName("Gerenciar conexões")
+        self.manage_button.clicked.connect(self.open_connections)
         header = QHBoxLayout()
         header.addWidget(self.title_label)
         header.addWidget(self.status_label, 1)
-        self.rows: dict[str, ProviderRow] = {"claude": ProviderRow(), "chatgpt": ProviderRow()}
+        header.addWidget(self.dashboard_button)
+        header.addWidget(self.manage_button)
+
+        self.cli_status = self._status_label("Claude Code: desconectado")
+        self.codex_status = self._status_label("Codex CLI: desconectado")
+        self.antigravity_status = self._status_label("Antigravity: desconectado")
+
         self.expanded_page = QWidget()
-        layout = QVBoxLayout(self.expanded_page)
-        layout.setContentsMargins(14, 10, 14, 10)
-        layout.setSpacing(6)
-        layout.addLayout(header)
-        for row in self.rows.values():
-            layout.addWidget(row)
+        expanded = QVBoxLayout(self.expanded_page)
+        expanded.setContentsMargins(16, 12, 16, 12)
+        expanded.setSpacing(10)
+        expanded.addLayout(header)
+        self._expanded_cards_scroll = QScrollArea()
+        self._expanded_cards_scroll.setObjectName("expandedCardsScroll")
+        self._expanded_cards_scroll.setWidgetResizable(True)
+        self._expanded_cards_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self._expanded_cards_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._expanded_cards_scroll.setStyleSheet(
+            "QScrollArea { background:transparent; border:0; }"
+        )
+        self._expanded_cards_scroll.viewport().setStyleSheet("background:transparent;")
+        self._expanded_cards_content = QWidget()
+        self._expanded_cards_content.setObjectName("expandedCardsContent")
+        self._expanded_cards_content.setStyleSheet("background:transparent;border:0;")
+        self._expanded_card_grid = QGridLayout(self._expanded_cards_content)
+        self._expanded_card_grid.setContentsMargins(0, 0, 0, 0)
+        self._expanded_card_grid.setSpacing(10)
+        self._expanded_cards_scroll.setWidget(self._expanded_cards_content)
+        self._expanded_cards_scroll.setMinimumHeight(0)
+        self._quota_layouts = {}
+        self._quota_scrolls = {}
+        self.provider_cards = {}
+        self._provider_headings = {}
+        self._provider_status_labels = {}
+        self._sparklines: dict[str, Sparkline] = {}
+        for key, title, status, icon_name in (
+            ("claude", "Claude Code", self.cli_status, "claude"),
+            ("codex", "Codex CLI", self.codex_status, "codex"),
+            ("antigravity", "Antigravity", self.antigravity_status, "antigravity"),
+        ):
+            card = QFrame()
+            card.setObjectName("providerCard")
+            card.setStyleSheet(
+                f"QFrame#providerCard {{ background:{TOKENS['card_inner']};"
+                f" border:1px solid {TOKENS['card_border']}; border-radius:{RADIUS_INNER}px; }}"
+            )
+            card_layout = QVBoxLayout(card)
+            card_layout.setContentsMargins(12, 10, 12, 10)
+            card_layout.setSpacing(7)
+            head = QHBoxLayout()
+            head.setContentsMargins(0, 0, 0, 0)
+            badge = QLabel()
+            badge.setPixmap(icon(icon_name, TOKENS["accent"], 18).pixmap(18, 18))
+            badge.setStyleSheet("border:0;")
+            heading = QLabel(title)
+            heading.setStyleSheet(
+                f"color:{TOKENS['text']};font-size:11pt;font-weight:650;border:0;"
+            )
+            head.addWidget(badge)
+            head.addWidget(heading, 1)
+            card_layout.addLayout(head)
+            status.setStyleSheet(f"color:{TOKENS['muted']};font-size:8pt;border:0;")
+            status.setObjectName(f"{key}Status")
+            card_layout.addWidget(status)
+            if key in {"claude", "codex"}:
+                spark = Sparkline()
+                spark.setVisible(False)
+                spark.setObjectName(f"{key}Sparkline")
+                self._sparklines[key] = spark
+                card_layout.addWidget(spark)
+            quota_scroll = QScrollArea()
+            quota_scroll.setObjectName(f"{key}QuotaScroll")
+            quota_scroll.setWidgetResizable(True)
+            quota_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            quota_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            quota_scroll.setFrameShape(QFrame.Shape.NoFrame)
+            quota_scroll.setStyleSheet("QScrollArea { background:transparent; border:0; }")
+            quota_scroll.viewport().setStyleSheet("background:transparent;")
+            quota_content = QWidget()
+            quota_content.setStyleSheet("background:transparent;border:0;")
+            quota_layout = QVBoxLayout(quota_content)
+            quota_layout.setContentsMargins(0, 0, 0, 0)
+            quota_layout.setSpacing(4)
+            quota_scroll.setWidget(quota_content)
+            quota_scroll.setMinimumHeight(0)
+            card_layout.addWidget(quota_scroll, 1)
+            self._quota_layouts[key] = quota_layout
+            self._quota_scrolls[key] = quota_scroll
+            self.provider_cards[key] = card
+            self._provider_headings[key] = heading
+            self._provider_status_labels[key] = status
+        self._expanded_columns = len(self.provider_cards)
+        self._place_expanded_cards(self._expanded_columns)
+        expanded.addWidget(self._expanded_cards_scroll, 1)
+        self.empty_quota_label = QLabel("Nenhuma quota selecionada")
+        self.empty_quota_label.setStyleSheet("color:#d0d0d0;font-size:9pt;")
+        self.empty_quota_action = QPushButton("Escolher quotas")
+        self.empty_quota_action.clicked.connect(self.request_quota_visibility.emit)
+        expanded.addWidget(self.empty_quota_label)
+        expanded.addWidget(self.empty_quota_action)
+        expanded.addStretch(1)
 
         self.compact_page = QWidget()
-        clayout = QVBoxLayout(self.compact_page)
-        clayout.setContentsMargins(10, 6, 10, 6)
-        clayout.setSpacing(4)
-        self.compact_rows: dict[str, CompactRow] = {
-            "claude": CompactRow("claude"),
-            "chatgpt": CompactRow("chatgpt"),
-        }
-        for crow in self.compact_rows.values():
-            clayout.addWidget(crow)
-
+        compact_layout = QVBoxLayout(self.compact_page)
+        compact_layout.setContentsMargins(12, 8, 12, 8)
+        compact_layout.setSpacing(3)
+        compact_header = QHBoxLayout()
+        self.dashboard_compact_button = QPushButton("Dashboard")
+        self.dashboard_compact_button.setAccessibleName("Abrir Dashboard local")
+        self.dashboard_compact_button.setEnabled(False)
+        self.dashboard_compact_button.setToolTip("Dashboard indisponível")
+        self.dashboard_compact_button.clicked.connect(self.open_dashboard)
+        compact_header.addWidget(self.dashboard_compact_button)
+        self.manage_compact_button = QPushButton("Conexões")
+        self.manage_compact_button.setAccessibleName("Gerenciar conexões")
+        self.manage_compact_button.clicked.connect(self.open_connections)
+        compact_header.addWidget(self.manage_compact_button)
+        compact_layout.addLayout(compact_header)
+        self.compact_scroll = QScrollArea()
+        self.compact_scroll.setObjectName("compactQuotaScroll")
+        self.compact_scroll.setWidgetResizable(True)
+        self.compact_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.compact_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.compact_scroll.setStyleSheet("QScrollArea { background:transparent; border:0; }")
+        self.compact_scroll.viewport().setStyleSheet("background:transparent;")
+        compact_content = QWidget()
+        compact_content.setStyleSheet("background:transparent;border:0;")
+        compact_content_layout = QVBoxLayout(compact_content)
+        compact_content_layout.setContentsMargins(0, 0, 0, 0)
+        compact_content_layout.setSpacing(4)
+        self.compact_meters = {}
+        self._compact_layouts = {}
+        for key, title in (
+            ("claude", "Claude Code"),
+            ("codex", "Codex CLI"),
+            ("antigravity", "Antigravity"),
+        ):
+            group = QWidget()
+            group_layout = QVBoxLayout(group)
+            group_layout.setContentsMargins(0, 0, 0, 2)
+            group_layout.setSpacing(2)
+            group_title = QLabel(title)
+            group_title.setStyleSheet("color:#f2f5fa;font-size:9pt;font-weight:600;")
+            group_layout.addWidget(group_title)
+            meter_rows = []
+            for _ in range(2):
+                row = _CompactQuotaRow("Janela não informada", group)
+                group_layout.addWidget(row)
+                meter_rows.append(row)
+            compact_content_layout.addWidget(group)
+            self._compact_layouts[key] = group_layout
+            self.compact_meters[key] = meter_rows
+        compact_content.setFixedHeight(compact_content_layout.minimumSize().height())
+        self.compact_scroll.setWidget(compact_content)
+        self.compact_scroll.setMinimumHeight(0)
+        self.compact_scroll.setMaximumHeight(compact_content_layout.minimumSize().height())
+        compact_layout.addWidget(self.compact_scroll, 1)
+        self.empty_quota_compact_label = QLabel("Nenhuma quota selecionada")
+        self.empty_quota_compact_label.setStyleSheet("color:#d0d0d0;font-size:8pt;")
+        self.empty_quota_compact_action = QPushButton("Mostrar quotas")
+        self.empty_quota_compact_action.clicked.connect(self.request_quota_visibility.emit)
+        compact_layout.addWidget(self.empty_quota_compact_label)
+        compact_layout.addWidget(self.empty_quota_compact_action)
         self.stack = QStackedWidget()
         self.stack.addWidget(self.expanded_page)
         self.stack.addWidget(self.compact_page)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.addWidget(self.stack)
+        self._quota_rows = {source: [] for source in ("claude", "codex", "antigravity")}
         self._apply_mode()
 
         self._tick_timer = QTimer(self)
         self._tick_timer.timeout.connect(self.tick)
         self._tick_timer.start(1000)
-        self._refresh_timer = QTimer(self)
-        self._refresh_timer.timeout.connect(self.refresh)
-        self._refresh_timer.start(30_000)
-        self.refresh()
+        self._render_statuses()
+        self._render_quota_selection()
+        self._schedule_status_layout()
+
+    @staticmethod
+    def _status_label(text: str, size: int = 10) -> QLabel:
+        label = QLabel(text)
+        label.setStyleSheet(f"color:#d0d0d0;font-size:{size}pt;")
+        label.setWordWrap(True)
+        return label
+
+    @staticmethod
+    def _minimum_label_word_width(label: QLabel) -> int:
+        words = label.text().split()
+        return max(
+            (label.fontMetrics().horizontalAdvance(word) for word in words),
+            default=0,
+        )
+
+    def _minimum_expanded_card_width(self) -> int:
+        minimum = 0
+        for source, card in self.provider_cards.items():
+            margins = card.layout().contentsMargins()
+            content_width = (
+                self._provider_headings[source]
+                .fontMetrics()
+                .horizontalAdvance(self._provider_headings[source].text())
+            )
+            content_width = max(
+                content_width,
+                self._minimum_label_word_width(self._provider_status_labels[source]),
+            )
+            for row in self._quota_rows[source]:
+                top_layout = row.layout().itemAt(0).layout()
+                row_width = (
+                    self._minimum_label_word_width(row.title)
+                    + self._minimum_label_word_width(row.value)
+                    + max(8, top_layout.spacing())
+                )
+                content_width = max(
+                    content_width,
+                    row_width,
+                    self._minimum_label_word_width(row.reset),
+                )
+            minimum = max(
+                minimum,
+                content_width + margins.left() + margins.right() + 40,
+            )
+        return max(minimum, CARD_MIN_WIDTH)
+
+    def _place_expanded_cards(self, columns: int) -> None:
+        while self._expanded_card_grid.count():
+            self._expanded_card_grid.takeAt(0)
+        for index, card in enumerate(self.provider_cards.values()):
+            self._expanded_card_grid.addWidget(card, index // columns, index % columns)
+        for column in range(len(self.provider_cards)):
+            self._expanded_card_grid.setColumnStretch(column, int(column < columns))
+
+    def _reflow_expanded_cards(self, available_width: int) -> None:
+        spacing = self._expanded_card_grid.spacing()
+        minimum_width = max(1, self._minimum_expanded_card_width())
+        columns = max(
+            1,
+            min(
+                len(self.provider_cards),
+                (max(1, available_width) + spacing) // (minimum_width + spacing),
+            ),
+        )
+        if columns != self._expanded_columns:
+            self._expanded_columns = columns
+            self._place_expanded_cards(columns)
+
+    def _schedule_status_layout(self) -> None:
+        if self._status_layout_pending:
+            return
+        self._status_layout_pending = True
+        QTimer.singleShot(0, self._reflow_status_labels)
+
+    def _reflow_status_labels(self) -> None:
+        self._status_layout_pending = False
+        for label in (self.cli_status, self.codex_status, self.antigravity_status):
+            document = QTextDocument()
+            document.setDocumentMargin(0)
+            document.setDefaultFont(label.font())
+            document.setPlainText(label.text())
+            margins = label.contentsMargins()
+            document.setTextWidth(
+                max(1, label.contentsRect().width() - margins.left() - margins.right())
+            )
+            minimum_height = math.ceil(document.size().height()) + margins.top() + margins.bottom()
+            if label.minimumHeight() != minimum_height:
+                label.setMinimumHeight(minimum_height)
+        self._apply_mode()
 
     def paintEvent(self, event) -> None:  # noqa: N802
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(24, 24, 28, 235))
-        p.drawRoundedRect(self.rect(), 12, 12)
+        """Translucent dark card: vertical gradient, rounded corners, hairline border."""
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        gradient = QLinearGradient(0, 0, 0, self.height())
+        top = QColor(TOKENS["card_top"])
+        bottom = QColor(TOKENS["card_bottom"])
+        gradient.setColorAt(0, QColor(top.red(), top.green(), top.blue(), 236))
+        gradient.setColorAt(1, QColor(bottom.red(), bottom.green(), bottom.blue(), 240))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(gradient)
+        painter.drawRoundedRect(rect, RADIUS_CARD, RADIUS_CARD)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QColor(255, 255, 255, 22), 1))
+        painter.drawRoundedRect(rect, RADIUS_CARD, RADIUS_CARD)
+        painter.end()
 
-    def _effective_views(self, now: datetime) -> dict[str, ProviderView]:
-        views = dict(self._views)
-        view = views.get("claude")
-        if view is None:
-            return views
-        if self._conn.claude_tabs != 1:
-            if self._conn.claude_tabs is None:
-                identity_label = "estimado · identidade não confirmada"
-            elif self._conn.claude_tabs == 0:
-                identity_label = "estimado · sem aba Claude ativa"
-            else:
-                identity_label = "estimado · múltiplas abas"
-            view = replace(
-                view,
-                pct_5h=view.estimated_pct_5h if view.estimated_pct_5h is not None else view.pct_5h,
-                level_5h=level_for_percent(view.estimated_pct_5h or 0, view.estimated_blocked_5h),
-                reset_5h=view.estimated_reset_5h,
-                pct_week=view.estimated_pct_week
-                if view.estimated_pct_week is not None
-                else view.pct_week,
-                level_week=level_for_percent(
-                    view.estimated_pct_week or 0, view.estimated_blocked_week
-                ),
-                reset_week=view.estimated_reset_week,
-                rate_limited=view.estimated_rate_limited,
-                source_5h=identity_label,
-                source_week=identity_label,
-                reset_source_5h="estimado",
-                reset_source_week="estimado",
-                model_quota="",
-                model_quotas=(),
-                official_until_5h=None,
-                official_until_week=None,
-                quota_identity=None,
-                quota_state="unavailable",
-                quota_fresh_5h=False,
-                quota_fresh_week=False,
-                official_reset_5h=None,
-                official_reset_week=None,
-                identity_state=(
-                    "unconfirmed"
-                    if self._conn.claude_tabs is None
-                    else "no_tab"
-                    if self._conn.claude_tabs == 0
-                    else "multiple_tabs"
-                ),
+    def set_connections_callback(self, callback: Callable[[], None]) -> None:
+        self._manage_callback = callback
+
+    def set_dashboard_callback(self, callback: Callable[[], None] | None) -> None:
+        self._dashboard_callback = callback
+        available = callback is not None
+        for button in (self.dashboard_button, self.dashboard_compact_button):
+            button.setEnabled(available)
+            button.setToolTip("Abre Dashboard existente" if available else "Dashboard indisponível")
+
+    def open_dashboard(self) -> None:
+        if self._dashboard_callback is not None:
+            self._dashboard_callback()
+
+    def _set_quota_rows(self, source: str, rows: list[dict]) -> None:
+        layout = self._quota_layouts[source]
+        rendered = self._quota_rows[source]
+        for index, data in enumerate(rows):
+            if index >= len(rendered):
+                row = _QuotaRow("Quota", self.provider_cards[source])
+                rendered.append(row)
+                layout.addWidget(row)
+            row = rendered[index]
+            row.update_value(
+                str(data.get("label") or "Janela não informada"),
+                data.get("percent"),
+                data.get("reset_at"),
+                self._clock,
+                str(data.get("tooltip") or ""),
+                reset_state=data.get("reset_state", "unknown"),
+                observed_at=data.get("observed_at"),
             )
-        else:
-            models = resolve_model_quotas(view.model_quotas, now)
-            view = replace(view, model_quotas=models, model_quota=model_quota_label(models))
-            updates = {}
-            if (
-                view.quota_fresh_5h
-                and view.identity_state == "confirmed"
-                and view.quota_identity
-                and view.official_reset_5h
-                and view.official_until_5h == view.official_reset_5h
-                and now >= view.official_reset_5h
+            row.setVisible(data.get("visible", True))
+        for row in rendered[len(rows) :]:
+            row.hide()
+
+    def _set_compact_rows(self, source: str, rows: list[dict]) -> None:
+        rendered = self.compact_meters[source]
+        for index, row in enumerate(rendered):
+            data = rows[index] if index < len(rows) else {}
+            row.update_value(
+                str(data.get("label") or "Janela não informada"),
+                data.get("percent"),
+                data.get("reset_at"),
+                self._clock,
+                str(data.get("tooltip") or ""),
+                reset_state=data.get("reset_state", "unknown"),
+                observed_at=data.get("observed_at"),
+            )
+            row.setVisible(data.get("visible", True))
+
+    def open_connections(self) -> None:
+        if self._manage_callback is not None:
+            self._manage_callback()
+
+    @staticmethod
+    def _valid_percent(percent, reset_at, now, *, reset_state="unknown", observed_at=None) -> bool:
+        return _valid_quota_value(percent, reset_at, reset_state, observed_at, now)
+
+    def _update_source_summary(self, source: str, status: str) -> None:
+        if source not in {"claude", "codex", "antigravity"}:
+            return
+        self._source_has_data[source] = status in {
+            "available",
+            "partial",
+            "no_local_data",
+            "connected",
+            "ok",
+        }
+        count = sum(self._source_has_data.values())
+        self.status_label.setText(f"{count} de 3 IAs conectadas")
+
+    def _set_sparkline(self, key: str, history: object) -> None:
+        """7-day token trend only when local history is authorised and has evidence."""
+        spark = self._sparklines.get(key)
+        if spark is None:
+            return
+        values = history.get("daily_tokens") if isinstance(history, dict) else None
+        visible = (
+            isinstance(history, dict)
+            and history.get("consent") is True
+            and has_history_trend(values)
+        )
+        spark.setValues(values if visible else [])
+        spark.setVisible(bool(visible))
+        spark.setToolTip("Tokens locais · últimos 7 dias" if visible else "")
+
+    def set_cli_status(self, data: dict) -> None:
+        self._payloads["claude"] = dict(data)
+        status = str(data.get("status", "unknown"))
+        auth_status = data.get("auth_status", "unknown")
+        history = data.get("history")
+        self._set_sparkline("claude", history)
+        summary_status = (
+            status
+            if status in {"available", "connected", "ok"}
+            else (history.get("status") if isinstance(history, dict) else status)
+        )
+        self._update_source_summary("claude", summary_status)
+        labels = {
+            "unknown": "Verificando",
+            "not_connected": "Não conectado",
+            "available": "Conectado",
+            "partial": "Cobertura parcial",
+            "not_authenticated": "Autenticação necessária",
+            "token_expired": "Quota indisponível",
+            "identity_changed": "Sessão atualizada",
+            "unsupported_auth": "Autenticação incompatível",
+            "request_failed": "Consulta indisponível",
+            "quota_unavailable": "Quota indisponível",
+            "session_expired": "Sessão expirada; renove no Claude Code",
+            "rate_limited": "Limite temporário",
+            "cli_not_installed": "Fonte local não detectada",
+            "disconnected": "Desconectado",
+        }
+        if status == "quota_unavailable" and auth_status == "authenticated":
+            labels[status] = "Sessão autenticada; quota indisponível"
+        details = []
+        observed_at = data.get("observed_at")
+        windows = (("five_hour", "5h", "claude_cli_5h"), ("seven_day", "7d", "claude_cli_weekly"))
+        rows = []
+        compact_rows = []
+        for key, name, selection in windows:
+            quota = data.get(key) if isinstance(data.get(key), dict) else {}
+            percent = quota.get("percent")
+            reset = quota.get("reset_at")
+            reset_state = quota.get("reset_state", "unknown")
+            visible = self._quota_visibility.get(selection, False)
+            if visible:
+                if isinstance(reset, datetime) and reset <= self._clock():
+                    details.append(f"{name}: quota desconhecida; reset vencido")
+                elif self._valid_percent(
+                    percent,
+                    reset,
+                    self._clock(),
+                    reset_state=reset_state,
+                    observed_at=observed_at,
+                ):
+                    reset_text = (
+                        format_countdown(reset, self._clock())
+                        if isinstance(reset, datetime)
+                        else "desconhecido"
+                    )
+                    details.append(f"{name}: {percent:g}% usado; reset {reset_text}")
+                else:
+                    details.append(f"{name}: quota desconhecida; reset desconhecido")
+            rows.append(
+                {
+                    "label": name,
+                    "percent": percent,
+                    "reset_at": reset,
+                    "reset_state": reset_state,
+                    "observed_at": observed_at,
+                    "visible": visible,
+                }
+            )
+            compact_rows.append(
+                {
+                    "label": name,
+                    "percent": percent,
+                    "reset_at": reset,
+                    "reset_state": reset_state,
+                    "observed_at": observed_at,
+                    "visible": visible,
+                }
+            )
+        self._set_quota_rows("claude", rows)
+        self._set_compact_rows("claude", compact_rows)
+        history_text = _history_summary("Claude Code", history)
+        if history_text is not None:
+            details.append(history_text)
+        self.cli_status.setText(labels.get(status, "Estado desconhecido"))
+        self.cli_status.setToolTip(
+            "\n".join(details or [labels.get(status, "Estado desconhecido")])
+        )
+        self._apply_mode()
+        self._schedule_status_layout()
+
+    def set_codex_status(self, data: dict) -> None:
+        self._payloads["codex"] = dict(data)
+        self._codex_payload = dict(data)
+        self._codex_observed_at = data.get("observed_at")
+        status = str(data.get("status", "unknown"))
+        history = data.get("history")
+        self._set_sparkline("codex", history)
+        summary_status = (
+            status
+            if status in {"available", "connected", "ok"}
+            else (history.get("status") if isinstance(history, dict) else status)
+        )
+        self._update_source_summary("codex", summary_status)
+        labels = {
+            "available": "Conectado",
+            "not_connected": "Não conectado",
+            "partial": "Cobertura parcial",
+            "cli_not_installed": "Fonte local não detectada",
+            "not_authenticated": "Autenticação necessária",
+            "auth_required": "Autenticação necessária",
+            "identity_changed": "Sessão atualizada",
+            "timeout": "Sem resposta",
+            "rate_limited": "Limite temporário",
+            "quota_unavailable": "Quota indisponível",
+            "session_expired": "Sessão expirada; renove no Claude Code",
+            "request_failed": "Consulta indisponível",
+            "unsupported_auth": "Autenticação incompatível",
+        }
+        details = []
+        if data.get("coverage_partial"):
+            details.append("Cobertura parcial (limite 256 janelas)")
+        rows = []
+        compact_candidates = []
+        for window in data.get("windows", [])[:256]:
+            if not isinstance(window, dict):
+                continue
+            scope = str(window.get("scope", ""))[:32]
+            limit_id = str(window.get("limit_id", "codex"))[:48].lower()
+            selected = (
+                f"codex_cli_{scope}" if limit_id == "codex" else f"codex_cli_{limit_id}_{scope}"
+            )
+            if not self._quota_visibility.get(selected, False):
+                continue
+            percent = window.get("percent")
+            reset = window.get("reset_at")
+            reset_state = window.get("reset_state", "unknown")
+            observed_at = data.get("observed_at")
+            if isinstance(reset, datetime) and reset <= self._clock():
+                value = "quota desconhecida (reset vencido)"
+            elif self._valid_percent(
+                percent,
+                reset,
+                self._clock(),
+                reset_state=reset_state,
+                observed_at=observed_at,
             ):
-                view = replace(view, renewal_boundary_5h=view.official_reset_5h)
-            if view.official_until_5h and now >= view.official_until_5h:
-                pct = view.estimated_pct_5h if view.estimated_pct_5h is not None else 0
-                updates.update(
-                    pct_5h=pct,
-                    level_5h=level_for_percent(pct, view.estimated_blocked_5h),
-                    reset_5h=view.estimated_reset_5h,
-                    source_5h="estimado · desatualizado",
-                    reset_source_5h="estimado",
-                    quota_fresh_5h=False,
-                    official_reset_5h=None,
-                )
-            if view.official_until_week and now >= view.official_until_week:
-                pct = view.estimated_pct_week if view.estimated_pct_week is not None else 0
-                updates.update(
-                    pct_week=pct,
-                    level_week=level_for_percent(pct, view.estimated_blocked_week),
-                    reset_week=view.estimated_reset_week,
-                    source_week="estimado · desatualizado",
-                    reset_source_week="estimado",
-                    quota_fresh_week=False,
-                    official_reset_week=None,
-                )
-            if updates:
-                updates["rate_limited"] = (
-                    (updates.get("pct_5h", view.pct_5h) >= 100 and not view.estimated_blocked_5h)
-                    or (
-                        updates.get("pct_week", view.pct_week) >= 100
-                        and not view.estimated_blocked_week
-                    )
-                    or view.estimated_rate_limited
-                )
-                view = replace(view, **updates)
-        views["claude"] = view
-        return views
-
-    def _render(self, now: datetime) -> None:
-        effective = self._effective_views(now)
-        for provider, row in self.rows.items():
-            view = effective.get(provider)
-            if view is not None:
-                row.render(view, now)
-                self.compact_rows[provider].render(view, now)
-
-    def _observe_renewals(self, now: datetime) -> None:
-        views = self._effective_views(now)
-        view = views.get("claude")
-        if view is not None:
-            unsafe_identity = (
-                self._conn.clients <= 0
-                or self._conn.claude_tabs != 1
-                or view.identity_state != "confirmed"
-            )
-            has_official_generation = (
-                view.quota_fresh_5h
-                or view.official_reset_5h is not None
-                or "claude" in self._renewal_armed
-            )
-            if unsafe_identity and has_official_generation:
-                self._renewal.forget("claude")
-                self._renewal_armed.discard("claude")
-                self._renewal_invalidated_at.setdefault("claude", now)
+                value = f"{percent:g}% usado"
             else:
-                signature = (
-                    view.quota_state,
-                    view.identity_state,
-                    str(view.quota_fresh_5h),
-                    str(view.official_reset_5h or ""),
-                    view.quota_identity or "",
-                    view.reset_5h.isoformat() if view.reset_5h else "",
-                    str(view.quota_observed_at_5h or ""),
+                value = "quota desconhecida"
+            reset_text = (
+                format_countdown(reset, self._clock())
+                if isinstance(reset, datetime)
+                else "desconhecido"
+            )
+            label = str(window.get("limit_name") or limit_id)[:48]
+            duration = window.get("window_minutes")
+            duration_text = (
+                f" {duration}m"
+                if isinstance(duration, int) and not isinstance(duration, bool)
+                else ""
+            )
+            window_name = (
+                "5h"
+                if duration == 300
+                else "7d"
+                if duration == 10080
+                else f"{duration} min"
+                if isinstance(duration, int) and not isinstance(duration, bool)
+                else "Janela não informada"
+            )
+            details.append(f"{label} · {scope}{duration_text}: {value}; reset {reset_text}")
+            rows.append(
+                {
+                    "label": f"{window_name} · {label}",
+                    "percent": percent,
+                    "reset_at": reset,
+                    "reset_state": reset_state,
+                    "observed_at": observed_at,
+                    "visible": self._quota_visibility.get(selected, False),
+                }
+            )
+            compact_candidates.append(
+                (duration, window_name, label, percent, reset, selected, reset_state, observed_at)
+            )
+        while len(rows) < 2:
+            fallback_scope = "primary" if not rows else "secondary"
+            rows.append(
+                {
+                    "label": "Janela não informada",
+                    "percent": None,
+                    "reset_at": None,
+                    "reset_state": "unknown",
+                    "observed_at": None,
+                    "visible": self._quota_visibility.get(f"codex_cli_{fallback_scope}", False),
+                }
+            )
+        self._set_quota_rows("codex", rows)
+        compact_candidates.sort(
+            key=lambda item: (
+                0
+                if item[0] == 300
+                else 1
+                if item[0] == 10080
+                else 2
+                if isinstance(item[0], int)
+                else 3,
+                item[0] if isinstance(item[0], int) else math.inf,
+                item[2].casefold(),
+            )
+        )
+        compact_rows = [
+            {
+                "label": item[1],
+                "percent": item[3],
+                "reset_at": item[4],
+                "reset_state": item[6],
+                "observed_at": item[7],
+                "visible": self._quota_visibility.get(item[5], False),
+            }
+            for item in compact_candidates[:2]
+        ]
+        while len(compact_rows) < 2:
+            fallback_scope = "primary" if not compact_rows else "secondary"
+            compact_rows.append(
+                {
+                    "label": "Janela não informada",
+                    "percent": None,
+                    "reset_at": None,
+                    "reset_state": "unknown",
+                    "observed_at": None,
+                    "visible": self._quota_visibility.get(f"codex_cli_{fallback_scope}", False),
+                }
+            )
+        self._set_compact_rows("codex", compact_rows)
+        history_text = _history_summary("Codex CLI", history, codex=True)
+        if history_text is not None:
+            details.append(history_text)
+        self.codex_status.setText(labels.get(status, "Estado desconhecido"))
+        self.codex_status.setToolTip(
+            "\n".join(details or [labels.get(status, "Estado desconhecido")])
+        )
+        self._apply_mode()
+        self._schedule_status_layout()
+
+    def set_antigravity_status(self, data: dict) -> None:
+        self._payloads["antigravity"] = dict(data)
+        status = str(data.get("status", "unknown"))
+        self._update_source_summary("antigravity", status)
+        labels = {
+            "unknown": "Verificando",
+            "not_connected": "Não conectado",
+            "consent_required": "Autorização necessária",
+            "ide_not_found": "Serviço local não detectado",
+            "server_not_found": "Serviço local não detectado",
+            "quota_unavailable": "Quota indisponível",
+            "request_failed": "Consulta indisponível",
+            "identity_changed": "Estado atualizado",
+            "available": "Conectado",
+            "partial": "Cobertura parcial",
+        }
+        quota_rows = []
+        compact_candidates = []
+        for bucket in data.get("buckets", [])[:256]:
+            if not isinstance(bucket, dict):
+                continue
+            bucket_id = str(bucket.get("bucket_id", ""))[:48].lower()
+            window = str(bucket.get("window", "unknown"))[:24].lower()
+            key = f"antigravity_{bucket_id}_{window}"
+            if not self._quota_visibility.get(
+                key, self._quota_visibility.get("antigravity", False)
+            ):
+                continue
+            percent = bucket.get("used_percent")
+            reset = bucket.get("reset_at")
+            reset_state = bucket.get("reset_state", "unknown")
+            observed_at = data.get("observed_at")
+            model = str(bucket.get("model") or bucket_id)[:48]
+            duration = bucket.get("window_minutes")
+            window_name = (
+                "5h"
+                if duration == 300 or window == "5h"
+                else "7d"
+                if duration == 10080 or window == "weekly"
+                else "Janela não informada"
+            )
+            unknown_window = window_name == "Janela não informada"
+            quota_rows.append(
+                {
+                    "label": "Janela?" if unknown_window else f"{model} · {window_name}",
+                    "tooltip": f"{model} · {window_name}",
+                    "percent": percent,
+                    "reset_at": reset,
+                    "reset_state": reset_state,
+                    "observed_at": observed_at,
+                    "visible": self._quota_visibility.get(
+                        key, self._quota_visibility.get("antigravity", False)
+                    ),
+                }
+            )
+            compact_candidates.append(
+                (
+                    duration,
+                    window_name,
+                    model,
+                    percent,
+                    reset,
+                    key,
+                    window,
+                    reset_state,
+                    observed_at,
                 )
-                previous = self._renewal_source.get("claude")
-                confirmed_due = (
-                    view.renewal_boundary_5h is not None
-                    and view.renewal_boundary_5h <= now
-                    and previous is not None
-                    and previous[4] == (view.quota_identity or "")
-                    and previous[5] == view.renewal_boundary_5h.isoformat()
-                    and "claude" in self._renewal_armed
-                )
-                if confirmed_due:
-                    # Keep tracker's armed eligibility for this confirmed generation;
-                    # effective fallback after reset must not rewrite it.
-                    pass
-                elif self._renewal_invalidated_at.get("claude") is not None:
-                    invalidated_at = self._renewal_invalidated_at["claude"]
-                    new_observation = (
-                        view.quota_fresh_5h
-                        and view.quota_observed_at_5h is not None
-                        and view.quota_observed_at_5h > invalidated_at
-                    )
-                    if new_observation:
-                        self._renewal_invalidated_at.pop("claude", None)
-                        self._renewal_source.pop("claude", None)
-                        previous = None
-                    else:
-                        self._renewal.forget("claude")
-                        self._renewal_source["claude"] = signature
-                        previous = signature
-                if not confirmed_due and (
-                    not unsafe_identity
-                    and "claude" not in self._renewal_invalidated_at
-                    and previous != signature
-                ):
-                    self._renewal.forget("claude")
-                    self._renewal_armed.discard("claude")
-                    self._renewal_source["claude"] = signature
-                    if view.reset_5h is not None and view.reset_5h > now:
-                        self._renewal.observe({"claude": view})
-                        self._renewal_armed.add("claude")
-                elif (
-                    not confirmed_due
-                    and not unsafe_identity
-                    and "claude" not in self._renewal_invalidated_at
-                    and "claude" in self._renewal_armed
-                ):
-                    self._renewal.observe({"claude": view})
-                elif (
-                    not confirmed_due
-                    and not view.quota_fresh_5h
-                    and "claude" not in self._renewal_invalidated_at
-                    and view.source_5h.startswith("estimado")
-                    and "desatualizado" not in view.source_5h
-                ):
-                    self._renewal.observe({"claude": view})
-        chatgpt = views.get("chatgpt")
-        if chatgpt is not None:
-            self._renewal.observe({"chatgpt": chatgpt})
+            )
+        while len(quota_rows) < 2:
+            quota_rows.append(
+                {
+                    "label": "Janela?",
+                    "tooltip": "Janela não informada",
+                    "percent": None,
+                    "reset_at": None,
+                    "reset_state": "unknown",
+                    "observed_at": None,
+                    "visible": self._quota_visibility.get("antigravity", False),
+                }
+            )
+        self._set_quota_rows("antigravity", quota_rows)
+        compact_candidates.sort(
+            key=lambda item: (
+                0
+                if item[0] == 300 or item[6] == "5h"
+                else 1
+                if item[0] == 10080 or item[6] == "weekly"
+                else 2
+                if isinstance(item[0], int)
+                else 3,
+                item[0] if isinstance(item[0], int) else math.inf,
+                item[2].casefold(),
+            )
+        )
+        compact_rows = [
+            {
+                "label": (
+                    "Janela?" if item[1] == "Janela não informada" else f"{item[2]} · {item[1]}"
+                ),
+                "tooltip": f"{item[2]} · {item[1]}",
+                "percent": item[3],
+                "reset_at": item[4],
+                "reset_state": item[7],
+                "observed_at": item[8],
+                "visible": self._quota_visibility.get(
+                    item[5], self._quota_visibility.get("antigravity", False)
+                ),
+            }
+            for item in compact_candidates[:2]
+        ]
+        while len(compact_rows) < 2:
+            compact_rows.append(
+                {
+                    "label": "Janela?",
+                    "tooltip": "Janela não informada",
+                    "percent": None,
+                    "reset_at": None,
+                    "reset_state": "unknown",
+                    "observed_at": None,
+                    "visible": self._quota_visibility.get("antigravity", False),
+                }
+            )
+        self._set_compact_rows("antigravity", compact_rows)
+        tooltip = [labels.get(status, "Estado desconhecido")]
+        if data.get("coverage_partial"):
+            tooltip.append("Cobertura parcial; limite de 256 janelas")
+        if status == "available" and not data.get("identity_known", False):
+            tooltip.append("Identidade de conta não exposta pelo serviço")
+        if not any(row.get("percent") is not None for row in quota_rows):
+            tooltip.append("Quota desconhecida; nenhuma janela válida recebida")
+        elif len(quota_rows) > 4:
+            tooltip.append(f"{len(quota_rows) - 4} janelas adicionais na lista expandida")
+        self.antigravity_status.setText(labels.get(status, "Estado desconhecido"))
+        self.antigravity_status.setToolTip("\n".join(tooltip))
+        self._apply_mode()
+        self._schedule_status_layout()
 
-    def _reload(self) -> datetime:
-        now = self._clock()
-        try:
-            self._views = self._view_loader(now)
-        except Exception:
-            log.exception("view_loader failed")
-        self._render(now)
-        return now
+    def set_antigravity_cli_status(self, data: dict) -> None:
+        self._payloads["antigravity_cli"] = dict(data)
 
-    def _emit_due(self, now: datetime) -> bool:
-        providers = self._renewal.due(now)
-        for p in providers:
-            self.renewed.emit(p)
-            self._renewal_armed.discard(p)
-        return bool(providers)
+    def _render_statuses(self) -> None:
+        self.cli_status.show()
+        self.codex_status.show()
+        self.antigravity_status.show()
 
-    def refresh(self) -> None:
-        """Recarrega o view-model (lê DB), re-renderiza e avisa renovações."""
-        now = self._reload()
-        self._observe_renewals(now)
-        if self._emit_due(now):
-            self._reload()  # snapshot pos-reset; due ja foi consumido
+    def set_quota_visibility(self, selection: dict[str, bool], *, resize: bool = True) -> None:
+        self._quota_visibility = parse_quota_visibility(selection)
+        self._selection_active = resize
+        self._render_quota_selection()
+        self._render_statuses()
+        self.set_cli_status(self._payloads["claude"])
+        self.set_codex_status(self._payloads["codex"])
+        self.set_antigravity_status(self._payloads["antigravity"])
+        self.set_antigravity_cli_status(self._payloads["antigravity_cli"])
+        self._apply_mode()
+
+    def _render_quota_selection(self) -> None:
+        empty = not any(self._quota_visibility.values())
+        self.empty_quota_label.setVisible(empty)
+        self.empty_quota_action.setVisible(empty)
+        self.empty_quota_compact_label.setVisible(empty)
+        self.empty_quota_compact_action.setVisible(empty)
+
+    def on_update(self, kind: str, payload: dict) -> None:
+        if kind == "cli":
+            self.set_cli_status(payload)
+        elif kind == "codex":
+            self.set_codex_status(payload)
+        elif kind == "antigravity":
+            self.set_antigravity_status(payload)
+        elif kind == "antigravity_cli":
+            self.set_antigravity_cli_status(payload)
 
     def tick(self) -> None:
-        """Re-renderiza countdowns com o relógio atual; dispara renovação vencida."""
         now = self._clock()
-        self._render(now)
-        self._observe_renewals(now)
-        if self._emit_due(now):
-            self._reload()
+        for source, payload in tuple(self._payloads.items()):
+            observed = payload.get("observed_at")
+            if isinstance(observed, datetime) and (now - observed).total_seconds() > 120:
+                status = {
+                    "claude": self.set_cli_status,
+                    "codex": self.set_codex_status,
+                    "antigravity": self.set_antigravity_status,
+                    "antigravity_cli": self.set_antigravity_cli_status,
+                }[source]
+                status({"status": "unknown"})
+                continue
+            if source == "codex":
+                data = dict(payload)
+                data["windows"] = [
+                    {**w, "percent": None, "reset_at": None}
+                    if isinstance(w, dict)
+                    and isinstance(w.get("reset_at"), datetime)
+                    and w["reset_at"] <= now
+                    else w
+                    for w in payload.get("windows", [])
+                ]
+                self.set_codex_status(data)
+            elif source == "antigravity":
+                data = dict(payload)
+                data["buckets"] = [
+                    {**b, "used_percent": None, "reset_at": None}
+                    if isinstance(b, dict)
+                    and isinstance(b.get("reset_at"), datetime)
+                    and b["reset_at"] <= now
+                    else b
+                    for b in payload.get("buckets", [])
+                ]
+                self.set_antigravity_status(data)
+        self._render_statuses()
 
-    @Slot(str, dict)
-    def on_update(self, kind: str, payload: dict) -> None:
-        if kind in ("usage", "limit", "quota"):
-            self.refresh()
-        elif kind in ("conn", "status"):
-            self._conn = apply_conn_update(self._conn, kind, payload)
-            self.status_label.setText(conn_label(self._conn))
-            now = self._clock()
-            self._render(now)
-            self._observe_renewals(now)
-            if self._emit_due(now):
-                self._reload()
+    def refresh(self) -> None:
+        """Refresh CLI labels without loading historic Web usage from SQLite."""
+        self._render_statuses()
+
+    def set_compact(self, value: bool) -> None:
+        changed = bool(value) != self.compact
+        self.compact = bool(value)
+        self._hover_expanded = False
+        self._leave_timer.stop()
+        self._apply_mode()
+        self._schedule_status_layout()
+        if changed:
+            if self.on_compact_changed:
+                self.on_compact_changed(self.compact)
+            self.compact_changed.emit(self.compact)
+
+    def _apply_mode(self) -> None:
+        compact = self.effective_compact
+        page = self.compact_page if compact else self.expanded_page
+        minimum_width = COMPACT_MIN_WIDTH if compact else EXPANDED_MIN_WIDTH
+        self.stack.setCurrentWidget(page)
+        page_layout = page.layout()
+        if page_layout is not None:
+            page_layout.activate()
+        if compact:
+            page.adjustSize()
+        hint = page.sizeHint()
+        areas = _areas()
+        if not areas:
+            areas = [(0, 0, minimum_width, max(1, hint.height()))]
+        win = (self.x(), self.y(), self.width(), self.height())
+        area = pick_screen(win, areas)
+        narrow_header = not compact and area[2] < 600
+        self.dashboard_button.setText("Dashboard" if narrow_header else "Abrir Dashboard")
+        self.manage_button.setText("Conexões" if narrow_header else "Gerenciar conexões")
+        count = sum(self._source_has_data.values())
+        self.status_label.setText(f"{count}/3" if narrow_header else f"{count} de 3 IAs conectadas")
+        self.status_label.setToolTip(f"{count} de 3 IAs conectadas")
+        if page_layout is not None:
+            page_layout.activate()
+        if compact:
+            page.adjustSize()
+        hint = page.sizeHint()
+        width_limit = max(1, area[2] - 32) if area[2] > 32 else area[2]
+        height_limit = max(1, area[3] - 32) if area[3] > 32 else area[3]
+        if not compact:
+            margins = page_layout.contentsMargins() if page_layout is not None else None
+            horizontal_margins = margins.left() + margins.right() if margins else 0
+            self._reflow_expanded_cards(max(1, width_limit - horizontal_margins))
+            for source, scroll in self._quota_scrolls.items():
+                content = self._quota_layouts[source].parentWidget()
+                content.adjustSize()
+                scroll.setMinimumHeight(content.sizeHint().height())
+            if page_layout is not None:
+                page_layout.activate()
+            self._expanded_cards_content.adjustSize()
+            cards_hint_height = self._expanded_cards_content.sizeHint().height()
+            page_hint_height = page.sizeHint().height()
+            scroll_hint_height = self._expanded_cards_scroll.sizeHint().height()
+            fixed_height = max(0, page_hint_height - scroll_hint_height)
+            cards_height = min(cards_hint_height, max(0, height_limit - fixed_height))
+            self._expanded_cards_scroll.setMinimumHeight(cards_height)
+            if page_layout is not None:
+                page_layout.activate()
+            hint = page.sizeHint()
+        width = min(max(minimum_width, hint.width()), max(1, width_limit))
+        height_hint = page.heightForWidth(width) if page.hasHeightForWidth() else hint.height()
+        height = min(max(hint.height(), height_hint), max(1, height_limit))
+        size = (width, height)
+        old_size = (self.width(), self.height())
+        if old_size != size:
+            if self.isVisible():
+                pos = anchor_resize(win, size, pick_screen(win, areas))
+                self.setFixedSize(*size)
+                self.move(*clamp_to_screens(pos, size, areas))
+            else:
+                self.setFixedSize(*size)
+        elif self.isVisible():
+            self.setFixedSize(*size)
+        self.layout().activate()
+        self.stack.setGeometry(self.contentsRect())
+        page.setGeometry(self.stack.rect())
+        if page_layout is not None:
+            page_layout.activate()
 
     @property
     def effective_compact(self) -> bool:
         return self.compact and not self._hover_expanded
-
-    def _apply_mode(self) -> None:
-        compact = self.effective_compact
-        size = COMPACT_SIZE if compact else EXPANDED_SIZE
-        self.stack.setCurrentWidget(self.compact_page if compact else self.expanded_page)
-        if (self.width(), self.height()) == size:
-            return
-        areas = _areas()
-        if self.isVisible():
-            win = (self.x(), self.y(), self.width(), self.height())
-            pos = anchor_resize(win, size, pick_screen(win, areas))
-            pos = clamp_to_screens(pos, size, areas)
-            self.setFixedSize(*size)
-            self.move(*pos)
-        else:
-            self.setFixedSize(*size)
-
-    def set_compact(self, value: bool) -> None:
-        changed = value != self.compact
-        self.compact = value
-        self._hover_expanded = False
-        self._leave_timer.stop()
-        self._apply_mode()
-        if changed:
-            if self.on_compact_changed:
-                self.on_compact_changed(value)
-            self.compact_changed.emit(value)
 
     def set_opacity(self, pct) -> None:
         value = clamp_opacity(pct)
@@ -563,11 +1279,8 @@ class HudWindow(QWidget):
         self.click_through = on
         if on:
             self._leave_timer.stop()
-            if self._hover_expanded:
-                self._hover_expanded = False
-                self._apply_mode()
-        pos = self.pos()
-        visible = self.isVisible()
+            self._hover_expanded = False
+        pos, visible = self.pos(), self.isVisible()
         self.setWindowFlag(Qt.WindowType.WindowTransparentForInput, on)
         if visible:
             self.show()
@@ -575,35 +1288,38 @@ class HudWindow(QWidget):
         self.click_through_changed.emit(on)
 
     def toggle_visible(self) -> None:
-        if self.isVisible():
-            self.hide()
-        else:
-            self.show()
+        self.hide() if self.isVisible() else self.show()
+
+    def apply_saved_position(self, pos) -> None:
+        try:
+            normalized = normalize_hud_position(pos)
+        except SettingsFileError:
+            normalized = None
+        x, y = clamp_to_screens(
+            tuple(normalized) if normalized is not None else None,
+            (self.width(), self.height()),
+            _areas(),
+        )
+        self.move(x, y)
 
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
             self.set_compact(not self.compact)
 
     def enterEvent(self, event) -> None:  # noqa: N802
-        if self.compact and self._drag_offset is None:
+        if self.compact and self._drag_offset is None and not self._hover_expanded:
             self._leave_timer.stop()
-            if not self._hover_expanded:
-                self._hover_expanded = True
-                self._apply_mode()
+            self._hover_expanded = True
+            self._apply_mode()
 
     def leaveEvent(self, event) -> None:  # noqa: N802
         if self._hover_expanded and self._drag_offset is None:
-            self._leave_timer.start()
+            self._leave_timer.start(LEAVE_DELAY_MS)
 
     def _on_leave_timeout(self) -> None:
         if self._hover_expanded:
             self._hover_expanded = False
             self._apply_mode()
-
-    def apply_saved_position(self, pos) -> None:
-        p = tuple(pos) if pos is not None else None
-        x, y = clamp_to_screens(p, (self.width(), self.height()), _areas())
-        self.move(x, y)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
@@ -618,8 +1334,7 @@ class HudWindow(QWidget):
             return
         self._drag_offset = None
         win = (self.x(), self.y(), self.width(), self.height())
-        areas = _areas()
-        x, y = snap_to_edges(win, pick_screen(win, areas))
+        x, y = snap_to_edges(win, pick_screen(win, _areas()))
         self.move(x, y)
         if self.on_moved:
             self.on_moved(x, y)

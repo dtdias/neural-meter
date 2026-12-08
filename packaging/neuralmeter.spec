@@ -43,8 +43,15 @@ a = Analysis(
     datas=[
         (os.path.join(ASSETS, "icon.png"), "neuralmeter/assets"),
         (ICO, "neuralmeter/assets"),
+        (os.path.join(SRC, "neuralmeter", "web_assets"), "neuralmeter/web_assets"),
+        (os.path.join(SRC, "neuralmeter", "ui", "hud_icons"), "neuralmeter/ui/hud_icons"),
+        (os.path.join(SRC, "neuralmeter", "LICENSES"), "neuralmeter/LICENSES"),
+        (
+            os.path.join(SRC, "neuralmeter", "THIRD_PARTY_NOTICES.txt"),
+            "neuralmeter",
+        ),
     ],
-    hiddenimports=collect_submodules("websockets") + collect_submodules("neuralmeter"),
+    hiddenimports=collect_submodules("neuralmeter"),
     hookspath=[],
     runtime_hooks=[],
     excludes=EXCLUDES,

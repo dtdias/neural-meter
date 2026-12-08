@@ -1,6 +1,4 @@
-import hashlib
 import importlib.util
-import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -33,23 +31,25 @@ def test_find_iscc_none():
     assert bi.find_iscc({}, lambda n: None, lambda p: False) is None
 
 
-def test_extension_zip_contents_and_determinism(tmp_path):
-    a = bi.build_extension_zip(ROOT / "extension", tmp_path / "a.zip")
-    b = bi.build_extension_zip(ROOT / "extension", tmp_path / "b.zip")
-    with zipfile.ZipFile(a) as zf:
-        names = zf.namelist()
-    assert "manifest.json" in names
-    assert "src/background.js" in names
-    assert "icons/icon128.png" in names
-    assert names == sorted(names)
-    assert not any(n.startswith(("test", "node_modules")) or "package" in n for n in names)
-    assert not any(n.endswith(".md") for n in names)
-    assert hashlib.sha256(a.read_bytes()).digest() == hashlib.sha256(b.read_bytes()).digest()
+def test_installer_builder_has_no_extension_packaging():
+    source = (ROOT / "scripts" / "build_installer.py").read_text(encoding="utf-8")
+    assert "build_extension_zip" not in source
+    assert "Bridge-" not in source
+    assert not (ROOT / "extension").exists()
 
 
 def test_iscc_command():
     cmd = bi.iscc_command(Path("ISCC.exe"), Path("x.iss"), bi.__version__)
     assert f"/DAppVersion={bi.__version__}" in cmd
+    assert cmd[-1] == "x.iss"
+
+
+def test_iscc_command_supports_isolated_exe_and_output_paths():
+    exe = Path("C:/Temp/NeuralMeter.exe")
+    output = Path("C:/Temp/evidence setup")
+    cmd = bi.iscc_command(Path("ISCC.exe"), Path("x.iss"), "0.2.2", exe, output)
+    assert f"/DAppExePath={exe}" in cmd
+    assert f"/O{output}" in cmd
     assert cmd[-1] == "x.iss"
 
 
@@ -59,7 +59,11 @@ def test_iss_content():
         "{localappdata}\\Programs\\NeuralMeter",
         "uninsdeletevalue",
         "CurrentVersion\\Run",
+        '#define AppExePath "..\\dist\\NeuralMeter.exe"',
+        'Source: "{#AppExePath}";',
     ):
         assert needle in ISS_TEXT
     assert "{commonpf}" not in ISS_TEXT
     assert "admin" not in ISS_TEXT.lower()
+    assert "[UninstallRun]" not in ISS_TEXT
+    assert "taskkill" not in ISS_TEXT.lower()
