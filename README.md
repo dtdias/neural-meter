@@ -1,57 +1,159 @@
-# NeuralMeter
+<p align="center">
+  <img src="docs/assets/hero-pt.png" alt="NeuralMeter: uso e quotas do Claude Code, Codex CLI e Antigravity no Windows" width="100%">
+</p>
 
-Dashboard web local para acompanhar fontes CLI **Claude Code**, **Codex CLI** e **Antigravity CLI** no Windows. NeuralMeter não captura conversas do navegador e não envia prompts ou inicia inferência.
+<p align="center">
+  <a href="https://github.com/dtdias/neural-meter/releases/latest"><img alt="Última release" src="https://img.shields.io/github/v/release/dtdias/neural-meter?label=release&color=22c55e"></a>
+  <a href="https://github.com/dtdias/neural-meter/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/dtdias/neural-meter/total?color=38bdf8"></a>
+  <a href="LICENSE"><img alt="Licença MIT" src="https://img.shields.io/badge/licen%C3%A7a-MIT-3b82f6"></a>
+  <img alt="Windows 11 64 bits" src="https://img.shields.io/badge/Windows-11%20x64-0078D4">
+  <img alt="Python 3.12+" src="https://img.shields.io/badge/Python-3.12%2B-3776AB">
+</p>
 
-## Conexões
+<p align="center"><b>Português</b> · <a href="README.en.md">English</a></p>
 
-1. Rode `uv run neuralmeter`; dashboard abre em `http://127.0.0.1:8766`.
-2. Ative cada opção **Permitir leitura local** separadamente. Descoberta/instalação não ativa coleta.
-3. **Atualizar autorizadas** solicita leitura consentida respeitando intervalo mínimo e `Retry-After`; resposta recusada informa aguarde ou ausência de opt-in. **Encerrar NeuralMeter** para servidor local.
-4. Selecione período e tema. Tema é preferência visual, não opt-in.
+<p align="center">
+  <a href="https://github.com/dtdias/neural-meter/releases/latest"><b>Download</b></a> ·
+  <a href="#recursos">Recursos</a> ·
+  <a href="#privacidade">Privacidade</a> ·
+  <a href="#desenvolvimento">Desenvolvimento</a>
+</p>
 
-Claude Code consulta quota oficial via sessão local existente; Codex CLI usa app-server oficial em modo read-only. Antigravity CLI lê apenas contagens/metadata de layouts de histórico allowlisted após opt-in próprio; quota oficial Antigravity/Gemini permanece desconhecida. Sem login, refresh, setup de statusLine, varredura de portas, inferência ou alteração de processos de terceiros. Gemini CLI standalone e ChatGPT Web não são fontes suportadas.
+Acompanhe o uso e as quotas do **Claude Code**, do **Codex CLI** e do **Antigravity** em um painel local e em um HUD sempre visível. O NeuralMeter não envia prompts, não inicia inferência e só lê uma fonte depois que você a autoriza.
 
-Estados de instalação, autenticação, consentimento, quota e histórico local são distintos. Dado ausente/expirado/incompatível aparece desconhecido, nunca `0%`. Snapshot de quota fica em memória; credenciais, identidade bruta, texto de conversas e caminhos locais não entram na API.
+## Recursos
 
-## Privacidade e dados
+| | |
+|---|---|
+| 📊 **Dashboard local** | KPIs, séries de 30 dias por modelo, participação por modelo e tokens por hora. |
+| 🎛️ **HUD e bandeja** | Cartões translúcidos com anéis de quota, nos modos expandido e compacto. |
+| 🔐 **Consentimento por fonte** | Cada fonte é autorizada separadamente. Revogar limpa somente os dados daquela fonte. |
+| 🧭 **Origem explícita** | Quota oficial quando o provedor informa. Dado ausente aparece como indisponível, nunca como `0%`. |
+| 🎨 **Três temas** | Grafite, Claro e Aurora. Os anéis mudam de cor por nível de uso. |
+| 🏠 **Somente local** | Interface HTTP em `127.0.0.1`, banco SQLite local e nenhum backend na nuvem. |
 
-- Interface HTTP somente em `127.0.0.1`; sem captura de navegador/extensão/WebSocket ou conteúdo transmitido.
-- Consultas de quota somente após consentimento explícito persistente por fonte.
-- Credenciais não são copiadas para settings, logs, HUD ou SQLite.
-- Dados históricos SQLite e settings existentes são preservados durante migração para CLI-only; nenhum dado é removido na inicialização.
-- Conteúdo de histórico Antigravity pode ser lido em memória somente após consentimento independente; persistem somente consentimentos e preferências da interface, preservando settings anteriores.
+## Capturas
+
+| Dashboard · tema Grafite | Dashboard · tema Claro |
+|---|---|
+| <img src="docs/images/dashboard-dark.png" alt="Dashboard em tema Grafite com KPIs e gráficos"> | <img src="docs/images/dashboard-light.png" alt="Dashboard em tema Claro com KPIs e gráficos"> |
+
+| HUD expandido | HUD compacto |
+|---|---|
+| <img src="docs/images/hud-expanded.png" alt="HUD expandido com quotas do Claude Code e do Codex CLI"> | <img src="docs/images/hud-compact.png" alt="HUD compacto com quotas"> |
+
+<sub>Capturas feitas com dados sintéticos, sem dados pessoais nem contas reais.</sub>
 
 ## Instalação
 
-Esta revisão web local está em desenvolvimento e não tem release/instalador publicado. Rode a partir do código-fonte; artefatos antigos não refletem esta interface. Instalador/executável futuros podem não ter assinatura digital; Windows pode exibir aviso de segurança.
+Baixe os arquivos na [página da última release](https://github.com/dtdias/neural-meter/releases/latest):
 
-Desinstalação: Configurações do Windows → Aplicativos → NeuralMeter. Dados em `%LOCALAPPDATA%\NeuralMeter` permanecem; remova manualmente apenas se desejar apagar dados locais.
+- **`NeuralMeter-Setup-0.4.0.exe`**: instalador por usuário, sem administrador, em `%LOCALAPPDATA%\Programs\NeuralMeter`. O atalho na área de trabalho e a inicialização com o Windows são opcionais e vêm desmarcados.
+- **`NeuralMeter.exe`**: executável portátil, sem instalação.
+
+Confira a integridade com o SHA-256 publicado nas [notas da release](docs/release-notes/RELEASE_NOTES_0.4.0.md#verificação-de-integridade):
+
+```powershell
+Get-FileHash -Algorithm SHA256 .\NeuralMeter-Setup-0.4.0.exe
+```
+
+**Requisitos**
+
+- Windows 11 de 64 bits.
+- Para cada fonte, o Claude Code, o Codex CLI ou o Antigravity instalado e autenticado fora do NeuralMeter. O NeuralMeter não instala nem autentica essas CLIs.
+- Navegador padrão, para abrir o Dashboard.
+
+Para desinstalar, use Configurações → Aplicativos → NeuralMeter. Os dados em `%LOCALAPPDATA%\NeuralMeter` permanecem até você removê-los.
+
+## Primeiros passos
+
+1. Abra o NeuralMeter pelo menu Iniciar ou por `NeuralMeter.exe`. O HUD e o Dashboard iniciam juntos. O Dashboard abre em `http://127.0.0.1:8766`.
+2. Em **Conexões**, autorize cada fonte separadamente. Detectar uma CLI instalada não autoriza nenhuma leitura.
+3. Escolha o tema e o período. O tema é só preferência visual e não habilita coleta.
+
+| Opção | Efeito |
+|---|---|
+| `--no-browser` | Não abre o navegador. HUD e Dashboard continuam ativos. |
+| `--port 0` | Escolhe uma porta livre automaticamente. |
+| `--port PORTA` | Usa outra porta local (padrão `8766`). |
+
+## Fontes suportadas
+
+| Fonte | Quota | Histórico local (opt-in) | Requisito |
+|---|---|---|---|
+| **Claude Code** | Janelas oficiais de 5 horas e 7 dias, pela sessão OAuth local já existente. | Contadores de uso por modelo. Texto das conversas não é armazenado nem exibido. | Claude Code instalado e autenticado. |
+| **Codex CLI** | Janelas oficiais pelo app-server, somente leitura. | Contadores de uso por modelo. | Codex CLI instalado e autenticado. |
+| **Antigravity** | Quota informada pelo serviço do Antigravity, consultada por `agy usage --json` somente depois que você conecta ou atualiza explicitamente. Sem resposta compatível, o estado aparece como indisponível. | Estimativa a partir de caracteres, marcada com `~`, em layouts de histórico permitidos. | Antigravity CLI instalado. |
+
+Não são fontes suportadas: Gemini CLI standalone e ChatGPT Web.
+
+## Como funciona
+
+```mermaid
+flowchart LR
+  A[Claude Code] --> S
+  B[Codex CLI] --> S
+  C[Antigravity CLI] --> S
+  S[Serviço local<br/>consentimento por fonte] --> D[Dashboard HTTP<br/>127.0.0.1]
+  S --> H[HUD e bandeja<br/>mesmo processo]
+  D --> N[Navegador]
+```
+
+Um único serviço local lê somente as fontes autorizadas. O Dashboard e o HUD usam o mesmo estado de fontes e de consentimentos.
+
+## Privacidade
+
+- A interface HTTP escuta somente em `127.0.0.1`. Não há acesso pela rede local.
+- Nenhum prompt é enviado e nenhuma inferência é iniciada.
+- Consultas de quota acontecem somente depois de consentimento explícito, guardado por fonte.
+- Credenciais, identidade bruta e texto das conversas não são gravados em configurações, HUD ou SQLite.
+- Após uma falha de inicialização, o NeuralMeter grava localmente um `startup-error.log` com o rastro do erro.
+- O NeuralMeter não faz login, não renova tokens, não altera arquivos de configuração das CLIs e não varre portas.
+- Os seus dados ficam em `%LOCALAPPDATA%\NeuralMeter`.
 
 ## Desenvolvimento
 
-Requer Windows, Python 3.12+ (projeto usa `uv`/Python 3.13); Node não é necessário.
+Requisitos: Windows, Python 3.12 ou superior e [`uv`](https://docs.astral.sh/uv/).
 
 ```powershell
 uv sync
 uv run neuralmeter
-uv run neuralmeter --self-test
-uv run ruff check .
-uv run ruff format --check .
 uv run pytest
-uv run python scripts/perf_web_check.py --json
-uv run --with playwright python scripts/browser_e2e.py
+uv run ruff check .
 uv run python scripts/build_exe.py --smoke
-uv run python scripts/build_installer.py [--skip-exe]
+uv run python scripts/build_installer.py
 ```
 
-`perf_web_check.py` mede USS/CPU do processo backend e latência GET loopback real; não mede latência de provider. `browser_e2e.py` usa Chromium headless empacotado do Playwright + settings/transcript sintéticos temporários, sem perfil Chrome pessoal ou provider. Matriz gera 18 screenshots dos temas Grafite/Claro/Aurora nos rasters 800×600 e 1440×900, com CSS `zoom` e DPR 1/1.5/2; CSS zoom é distinto de zoom da toolbar e DPI físico. Testes browser/extension legados são N/A; E2E da UI web local é gate aplicável. Instalador gera somente Setup; ISCC ausente → exit 2 com instrução Inno Setup.
+<details>
+<summary>Verificações adicionais</summary>
 
-## Escopo e limitações
+```powershell
+uv run neuralmeter --self-test
+uv run ruff format --check .
+uv run python scripts/perf_web_check.py --json
+uv run --with playwright python scripts/browser_e2e.py
+```
 
-- Claude Code: quota OAuth depende de autenticação/sessão local compatível; estado de autenticação não equivale a quota confirmada.
-- Codex CLI: quotas retornadas pelo app-server oficial; não representa ChatGPT Web.
-- Antigravity CLI: parser bounded para histórico local, opt-in independente; tokens calculados por caracteres indicados com `~`; cobertura e semântica de eventos podem ser parciais. Quota oficial não disponível.
-- Limites/reset omitidos, vencidos ou incompatíveis aparecem desconhecidos; não inferir `0%`.
-- Gate de latência mede apenas backend+HTTP loopback, não resposta real do provider nem renderização de navegador.
+- `perf_web_check.py` mede CPU, memória e latência HTTP em loopback. Não mede latência de provedor nem renderização de navegador.
+- `browser_e2e.py` usa o Chromium headless empacotado do Playwright e fixtures sintéticas temporárias, sem perfil de navegador pessoal nem provedor real.
+- `build_installer.py` gera somente o Setup. Sem o Inno Setup instalado, o script termina com código 2 e mostra como instalá-lo.
 
-Requisitos e decisões históricas em [`prd.md`](prd.md), progresso em [`progress.md`](progress.md), instruções de desenvolvimento em [`AGENTS.md`](AGENTS.md).
+</details>
+
+## Estrutura do projeto
+
+| Caminho | Conteúdo |
+|---|---|
+| `src/neuralmeter/` | Núcleo, leitores das fontes, serviço local (`web.py`) e HUD/bandeja (`ui/`). |
+| `src/neuralmeter/web_assets/` | Dashboard: HTML, CSS e módulos ES empacotados localmente. |
+| `packaging/` | Especificação do PyInstaller e script do Inno Setup. |
+| `scripts/` | Builds, E2E, performance e smoke de release. |
+| `tests/` | Suíte pytest. |
+| `docs/` | Notas de release, imagens e heróis do README. |
+| `assets/` | Logo fonte e fontes VectorCraft do hero. |
+
+Documentação de projeto: [`prd.md`](prd.md) (requisitos), [`progress.md`](progress.md) (progresso) e [`AGENTS.md`](AGENTS.md) (instruções de desenvolvimento).
+
+## Licença
+
+Distribuído sob a [licença MIT](LICENSE).
