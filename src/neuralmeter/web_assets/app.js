@@ -91,7 +91,12 @@ function renderCards(data) {
     card.setAttribute("data-source", id);
     card.setAttribute("aria-label", name);
     const heading = node("div", "card-top");
-    heading.append(node("h3", "", name), node("span", "status", source.status_label || "Desconhecido"));
+    // Only fresh data is "ok" (green); expired, unknown or unavailable states are muted.
+    const okState = source.status === "available";
+    heading.append(
+      node("h3", "", name),
+      node("span", okState ? "status" : "status stale", source.status_label || "Desconhecido"),
+    );
     card.append(heading);
 
     {
@@ -107,6 +112,43 @@ function renderCards(data) {
       card.append(stack);
     }
 
+    if (id === "antigravity" && source.consent) {
+      // Explicit agy quota is never polled: always show its age; offer renewal when it is gone.
+      const renewable = source.refresh_available !== false;
+      const last = source.cli_quota_last_observed_at ? new Date(source.cli_quota_last_observed_at) : null;
+      const minutes =
+        last && Number.isFinite(last.getTime())
+          ? Math.max(0, Math.round((Date.now() - last.getTime()) / 60000))
+          : null;
+      if (minutes !== null) {
+        card.append(
+          node(
+            "div",
+            "agy-age",
+            renewable
+              ? `Atualizado há ${minutes} min · Atualize para renovar`
+              : `Atualizado há ${minutes} min`,
+          ),
+        );
+      }
+    }
+    if (id === "antigravity" && source.consent && source.refresh_available !== false) {
+      const renew = node("button", "button secondary", "Atualizar quota do agy");
+      renew.type = "button";
+      renew.addEventListener("click", async () => {
+        renew.disabled = true;
+        try {
+          await mutate("/api/refresh", { source: "antigravity" });
+          await load();
+        } catch {
+          notify("Atualização da quota do agy indisponível ou temporariamente limitada.");
+        } finally {
+          renew.disabled = false;
+        }
+      });
+      card.append(renew);
+    }
+
     const footer = node("div", "card-foot");
     if (id === "claude" || id === "codex") {
       const history = data.sources[`${id}_history`] || {};
@@ -116,9 +158,13 @@ function renderCards(data) {
       const type = id === "claude" ? "Claude Code" : "Codex CLI";
       footer.textContent = `${source.consent ? "Quota autorizada" : "Quota desativada"} · ${historyState} · ${type}`;
     } else {
-      const installation = source.status === "unknown"
-        ? "Instalação desconhecida"
-        : source.installed === false
+      // A quota observed from the local CLI proves the source is installed, even after it expired.
+      const observedBefore = source.refresh_available === true && Boolean(source.cli_quota_last_observed_at);
+      const installation = observedBefore
+        ? "Fonte local detectada"
+        : source.status === "unknown"
+          ? "Instalação desconhecida"
+          : source.installed === false
           ? "Fonte local não detectada"
           : "Fonte local detectada";
       const authentication = "Identidade de autenticação não exposta pelo serviço";
