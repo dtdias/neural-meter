@@ -1345,6 +1345,185 @@ def _series_layout_gate(browser, origin: str, report: dict) -> None:
     )
 
 
+def _agy_snapshot(now: datetime, *, expired: bool) -> dict:
+    """Synthetic public snapshot for the Antigravity card only; no agy process involved."""
+
+    def iso(value: datetime) -> str:
+        return value.isoformat().replace("+00:00", "Z")
+
+    def empty(label: str, consent: bool = False) -> dict:
+        return {
+            "status": "unknown",
+            "status_label": label,
+            "consent": consent,
+            "installed": None,
+            "auth_status": "unknown",
+            "discovery_status": "unknown",
+            "version": None,
+            "observed_at": None,
+            "quotas": [],
+            "buckets": [],
+            "models": [],
+            "periods": {},
+            "totals": {
+                "input_tokens": None,
+                "output_tokens": None,
+                "calculated_input_tokens": None,
+                "calculated_output_tokens": None,
+            },
+            "coverage_partial": False,
+            "identity_known": False,
+        }
+
+    agy = empty("Desconhecido", consent=True)
+    agy["installed"] = True
+    agy["discovery_status"] = "quota_supported"
+    agy["version"] = "1.5.26"
+    if expired:
+        agy["status_label"] = "Quota expirada"
+        agy["cli_quota_last_observed_at"] = iso(now - timedelta(minutes=35))
+        agy["refresh_available"] = True
+    else:
+        agy.update(
+            {
+                "status": "available",
+                "status_label": "Dados disponíveis",
+                "observed_at": iso(now - timedelta(minutes=3)),
+                "quotas": [
+                    {
+                        "label": "gemini-2.5-pro · 5h",
+                        "percent": 40,
+                        "used_percent": 40,
+                        "reset_at": iso(now + timedelta(hours=2)),
+                        "reset_state": "valid",
+                    }
+                ],
+                "refresh_available": False,
+                "cli_quota_last_observed_at": iso(now - timedelta(minutes=3)),
+            }
+        )
+    return {
+        "sources": {
+            "claude": empty("Desconhecido"),
+            "codex": empty("Desconhecido"),
+            "antigravity_cli": empty("Desconhecido"),
+            "claude_history": empty("Desconhecido"),
+            "codex_history": empty("Desconhecido"),
+            "antigravity": agy,
+        }
+    }
+
+
+def _agy_card_gate(browser, origin: str, output_dir: Path, report: dict) -> None:
+    """Antigravity card: valid explicit quota shows its age; expired quota shows the renewal action,
+    keyboard-activatable, which POSTs /api/refresh with source antigravity (intercepted)."""
+    now = datetime.now(UTC)
+    current = {"body": json.dumps(_agy_snapshot(now, expired=False))}
+    refresh_posts: list[dict] = []
+    context = browser.new_context(viewport={"width": 1440, "height": 900}, device_scale_factor=1)
+    try:
+        context.set_default_timeout(15_000)
+        page = context.new_page()
+        page.route(
+            "**/api/snapshot*",
+            lambda route, *_args: route.fulfill(
+                status=200, content_type="application/json", body=current["body"]
+            ),
+        )
+
+        def on_refresh(route, request):
+            refresh_posts.append(
+                {
+                    "method": request.method,
+                    "body": request.post_data_json,
+                    "csrf_header": bool(request.headers.get("x-neuralmeter-csrf")),
+                }
+            )
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({"accepted": True, "outcomes": {"antigravity": "queued"}}),
+            )
+
+        page.route("**/api/refresh", on_refresh)
+        seen_responses: list[str] = []
+        page_errors: list[str] = []
+        page.on("response", lambda r: seen_responses.append(f"{r.status} {urlsplit(r.url).path}"))
+        page.on("pageerror", lambda exc: page_errors.append(str(exc)[:160]))
+        _wait_page(page, origin)
+        card = page.locator('[data-source="antigravity"]')
+        try:
+            card.wait_for(timeout=6000)
+        except PlaywrightTimeoutError as exc:
+            raise AssertionError(
+                {
+                    "agy_card_not_visible": True,
+                    "responses": seen_responses[-12:],
+                    "page_errors": page_errors[:5],
+                    "source_cards_html": page.locator("#source-cards").inner_html()[:300],
+                }
+            ) from exc
+        _wait_until(lambda: "Atualizado há 3 min" in card.inner_text(), "agy valid age", 6.0)
+        valid_text = card.inner_text()
+        assert "Atualize para renovar" not in valid_text, valid_text
+        assert card.get_by_role("button", name="Atualizar quota do agy").count() == 0
+        valid_status = card.locator(".status")
+        assert "stale" not in (valid_status.get_attribute("class") or ""), valid_status.evaluate(
+            "el => el.className"
+        )
+        valid_color = valid_status.evaluate("el => getComputedStyle(el).color")
+        assert "Fonte local detectada" in card.locator(".card-foot").inner_text()
+        clipped = page.evaluate(
+            "() => [...document.querySelectorAll('#source-cards .status')]"
+            ".filter((el) => el.scrollWidth > el.clientWidth + 1).length"
+        )
+        assert clipped == 0, f"{clipped} status labels clipped horizontally"
+        card.screenshot(path=str(output_dir / "agy-card-valid.png"))
+
+        current["body"] = json.dumps(_agy_snapshot(now, expired=True))
+        page.reload(wait_until="domcontentloaded")
+        card.wait_for(timeout=6000)
+        _wait_until(lambda: "Quota expirada" in card.inner_text(), "agy expired label", 6.0)
+        expired_text = card.inner_text()
+        assert "Atualizado há 35 min · Atualize para renovar" in expired_text, expired_text
+        expired_status = card.locator(".status")
+        assert "stale" in (expired_status.get_attribute("class") or "")
+        assert "Quota expirada" in expired_status.inner_text()
+        assert expired_status.evaluate("el => getComputedStyle(el).color") != valid_color
+        assert "Fonte local detectada" in card.locator(".card-foot").inner_text()
+        assert "Instalação desconhecida" not in card.locator(".card-foot").inner_text()
+        clipped_expired = page.evaluate(
+            "() => [...document.querySelectorAll('#source-cards .status')]"
+            ".filter((el) => el.scrollWidth > el.clientWidth + 1).length"
+        )
+        assert clipped_expired == 0, f"{clipped_expired} status labels clipped (expired)"
+        button = card.get_by_role("button", name="Atualizar quota do agy")
+        assert button.is_visible()
+        assert button.evaluate("el => !el.disabled && el.tabIndex >= 0")
+        card.screenshot(path=str(output_dir / "agy-card-expired.png"))
+        button.focus()
+        assert button.evaluate("el => el === document.activeElement")
+        page.keyboard.press("Enter")
+        _wait_until(lambda: len(refresh_posts) >= 1, "agy refresh POST", 6.0)
+        post = refresh_posts[0]
+        assert post["method"] == "POST", post
+        assert post["body"] == {"source": "antigravity"}, post
+        assert post["csrf_header"] is True, post
+        report["agy_card_gate"] = {
+            "valid_age_visible": True,
+            "expired_label_visible": True,
+            "renewal_button_keyboard_activated": True,
+            "refresh_post": {"method": post["method"], "body": post["body"]},
+            "screenshots": ["agy-card-valid.png", "agy-card-expired.png"],
+        }
+        report["assertions"].append(
+            "Antigravity card: valid explicit quota shows age; expired quota shows label and a "
+            "keyboard-activated renewal POST with source antigravity (no agy process)"
+        )
+    finally:
+        context.close()
+
+
 def main(argv: list[str] | None = None) -> int:
     global SOURCE_MANIFEST_PATH, SOURCE_MANIFEST_SHA256
     if os.name == "nt" and hasattr(signal, "SIGBREAK"):
@@ -2571,7 +2750,11 @@ def main(argv: list[str] | None = None) -> int:
                 agy_card = page.locator("article[aria-label='Antigravity']")
                 assert agy_card.locator(".quota-line").count() == 1
                 assert agy_card.locator(".quota-line strong").inner_text() == "0%"
-                assert agy_card.locator(".quota-reset").inner_text() == "Renovação desconhecida"
+                assert agy_card.locator(".quota-row .quota-reset").count() == 1
+                assert (
+                    agy_card.locator(".quota-row .quota-reset").inner_text()
+                    == "Renovação desconhecida"
+                )
                 assert "Quota Antigravity · janela informada pelo serviço" in agy_card.inner_text()
                 assert all(
                     label not in agy_card.inner_text()
@@ -3048,6 +3231,7 @@ def main(argv: list[str] | None = None) -> int:
                 mark_phase("series_layout_gate_started")
                 _series_layout_gate(browser, dashboard.url, report)
                 mark_phase("series_layout_gate_complete")
+                _agy_card_gate(browser, dashboard.url, output_dir, report)
 
                 # UI shutdown is local API action only; no OS process is terminated by E2E.
                 page.get_by_role("button", name="Encerrar NeuralMeter").click()
