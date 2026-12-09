@@ -340,6 +340,16 @@ def _bounded_retry_delay(value: object) -> float | None:
     return min(RATE_LIMIT_MAX_SECONDS, seconds)
 
 
+def _antigravity_executable_present() -> bool:
+    """File-existence check of the official per-user or absolute PATH agy.exe; never executes it."""
+    from neuralmeter.antigravity_cli import _explicit_path_executable
+
+    try:
+        return _explicit_path_executable() is not None
+    except (OSError, ValueError):
+        return False
+
+
 def _new_snapshot() -> dict:
     return {
         "sources": {
@@ -1014,6 +1024,9 @@ class _SourceService:
         self.settings = load_settings(data_dir / "settings.json")
         self.displayed_sources = parse_displayed_sources(self.settings.get("displayed_sources"))
         self.snapshot = _new_snapshot()
+        # Local discovery at startup is a file check only: is the official agy executable present?
+        # agy is never run here (version and usage probes stay explicit user actions).
+        self.snapshot["sources"]["antigravity"]["installed"] = _antigravity_executable_present()
         self.generations = {source: 0 for source in SOURCES}
         self.snapshot_epochs = {source: 0 for source in SOURCES}
         self.snapshot_observed_mono: dict[str, float | None] = {source: None for source in SOURCES}
@@ -1593,6 +1606,10 @@ class _SourceService:
                     self.snapshot_observed_mono[source] = self.monotonic()
                     if source == "antigravity":
                         self.antigravity_quota_source = read.quota_source or "ide"
+                if source == "antigravity" and dto.get("installed") is False:
+                    # IDE absence says nothing about the agy CLI: re-check the official file on
+                    # each cycle (a cheap existence check; agy is never executed here).
+                    dto = {**dto, "installed": _antigravity_executable_present()}
                 self.snapshot["sources"][source].update(dto)
                 if source == "antigravity":
                     current = self.snapshot["sources"][source]

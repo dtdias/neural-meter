@@ -167,7 +167,8 @@ def test_measurement_preserves_scratch_when_owned_tree_is_unknown(
 
     monkeypatch.setitem(sys.modules, "psutil", psutil)
     monkeypatch.setattr(perf_check.tempfile, "mkdtemp", create_scratch)
-    monkeypatch.setattr(perf_check.subprocess, "Popen", lambda *_args, **_kwargs: launcher)
+    # Launcher started through the Job wrapper; this fake has no job (legacy parent-link path).
+    monkeypatch.setattr(perf_check.win_job, "spawn_in_job", lambda *_args, **_kwargs: launcher)
     monkeypatch.setattr(perf_check, "_wait_for_ready_pid", fail_readiness)
 
     with pytest.raises(perf_check.OwnedTreeUnknownError, match="scratch preserved"):

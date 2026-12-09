@@ -3,10 +3,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/dtdias/neural-meter/releases/download/v0.4.3/NeuralMeter-Setup-0.4.3.exe"><img alt="Download NeuralMeter 0.4.3 for Windows" src="https://img.shields.io/badge/Download%20NeuralMeter%200.4.3%20for%20Windows-0078D4?style=for-the-badge&logo=windows&logoColor=white"></a>
+  <a href="https://github.com/dtdias/neural-meter/releases/download/v0.4.4/NeuralMeter-Setup-0.4.4.exe"><img alt="Download NeuralMeter 0.4.4 for Windows" src="https://img.shields.io/badge/Download%20NeuralMeter%200.4.4%20for%20Windows-0078D4?style=for-the-badge&logo=windows&logoColor=white"></a>
 </p>
 
-<p align="center"><sub>Per-user installer · Windows 11 x64 · NeuralMeter-Setup-0.4.3.exe (≈48 MiB) · portable: <a href="https://github.com/dtdias/neural-meter/releases/download/v0.4.3/NeuralMeter.exe">NeuralMeter.exe</a> · <a href="https://github.com/dtdias/neural-meter/releases/latest">other options and SHA-256</a></sub></p>
+<p align="center"><sub>Per-user installer · Windows 11 x64 · NeuralMeter-Setup-0.4.4.exe (≈48 MiB) · portable: <a href="https://github.com/dtdias/neural-meter/releases/download/v0.4.4/NeuralMeter.exe">NeuralMeter.exe</a> · <a href="https://github.com/dtdias/neural-meter/releases/latest">other options and SHA-256</a></sub></p>
 
 <p align="center">
   <a href="https://github.com/dtdias/neural-meter/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/dtdias/neural-meter?label=release&color=22c55e"></a>
@@ -19,7 +19,7 @@
 <p align="center"><a href="README.md">Português</a> · <b>English</b></p>
 
 <p align="center">
-  <a href="https://github.com/dtdias/neural-meter/releases/download/v0.4.3/NeuralMeter-Setup-0.4.3.exe"><b>Download</b></a> ·
+  <a href="https://github.com/dtdias/neural-meter/releases/download/v0.4.4/NeuralMeter-Setup-0.4.4.exe"><b>Download</b></a> ·
   <a href="#features">Features</a> ·
   <a href="#privacy">Privacy</a> ·
   <a href="#development">Development</a>
@@ -55,13 +55,13 @@ Track **Claude Code**, **Codex CLI** and **Antigravity** usage and quotas in a l
 
 Download the files from the [latest release page](https://github.com/dtdias/neural-meter/releases/latest):
 
-- **[`NeuralMeter-Setup-0.4.3.exe`](https://github.com/dtdias/neural-meter/releases/download/v0.4.3/NeuralMeter-Setup-0.4.3.exe)**: per-user installer, no administrator rights, installs to `%LOCALAPPDATA%\Programs\NeuralMeter`. The desktop shortcut and starting with Windows are optional and unchecked by default.
+- **[`NeuralMeter-Setup-0.4.4.exe`](https://github.com/dtdias/neural-meter/releases/download/v0.4.4/NeuralMeter-Setup-0.4.4.exe)**: per-user installer, no administrator rights, installs to `%LOCALAPPDATA%\Programs\NeuralMeter`. The desktop shortcut and starting with Windows are optional and unchecked by default.
 - **`NeuralMeter.exe`**: portable executable, no installation.
 
-Verify the file with the SHA-256 published in the [release notes](docs/release-notes/RELEASE_NOTES_0.4.3.md#verificação-de-integridade) (the notes are in Portuguese):
+Verify the file with the SHA-256 published in the [release notes](docs/release-notes/RELEASE_NOTES_0.4.4.md#verificação-de-integridade) (the notes are in Portuguese):
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\NeuralMeter-Setup-0.4.3.exe
+Get-FileHash -Algorithm SHA256 .\NeuralMeter-Setup-0.4.4.exe
 ```
 
 **Requirements**

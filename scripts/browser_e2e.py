@@ -346,6 +346,8 @@ def _run_delayed_consent_rejection(
     screenshots: list[dict],
     mark_phase,
 ) -> dict:
+    # Install the shared poll gate first so the legacy inline block below is a no-op.
+    page.evaluate(_POLL_GATE_JS)
     checkbox = page.locator(f'input[data-source="{source}"]')
     consent_key = {
         "claude": "claude_cli_enabled",
@@ -406,17 +408,37 @@ def _run_delayed_consent_rejection(
                       enabled: payload.enabled
                     };
                   }
-                  const response = await originalFetch(input, init);
-                  const completedAt = performance.now();
-                  if (method === 'GET' && url.pathname === '/api/snapshot') {
-                    const data = await response.clone().json();
-                    state.snapshots.push({
-                      startedAt,
-                      completedAt,
-                      status: response.status,
-                      consent: data.sources?.claude?.consent
-                    });
+                  const isSnapshot = method === 'GET' && url.pathname === '/api/snapshot';
+                  if (isSnapshot && state.hold) {
+                    // Held while the scene ends: no new poll may be in flight when the next
+                    // document navigates, which would abort it (see navigation candidates).
+                    return new Promise(() => {});
                   }
+                  if (isSnapshot) state.inFlight = (state.inFlight || 0) + 1;
+                  let response;
+                  try {
+                    response = await originalFetch(input, init);
+                    if (isSnapshot) {
+                      // Read the whole body here, then give the app an in-memory copy: nothing is
+                      // left on the network when the next document navigates (no aborted body).
+                      const text = await response.text();
+                      const data = JSON.parse(text);
+                      state.snapshots.push({
+                        startedAt,
+                        completedAt: performance.now(),
+                        status: response.status,
+                        consent: data.sources?.claude?.consent
+                      });
+                      response = new Response(text, {
+                        status: response.status,
+                        statusText: response.statusText,
+                        headers: response.headers
+                      });
+                    }
+                  } finally {
+                    if (isSnapshot) state.inFlight -= 1;
+                  }
+                  const completedAt = performance.now();
                   if (method === 'POST' && url.pathname === '/api/consent' && state.post) {
                     state.post.status = response.status;
                     state.post.completedAt = completedAt;
@@ -425,6 +447,7 @@ def _run_delayed_consent_rejection(
                 };
               }
               window.__nmConsentRace.post = null;
+              window.__nmConsentRace.hold = false;
               window.__nmConsentRace.snapshots = [];
             }"""
         )
@@ -669,6 +692,13 @@ def _run_delayed_consent_rejection(
             screenshots,
             reset_scroll=False,
         )
+        # Settle the poll loop before the caller navigates: hold new snapshot polls and wait for
+        # the one in flight. Nothing is removed from the scene; only its request timing is ordered.
+        page.evaluate("() => { window.__nmConsentRace.hold = true; }")
+        page.wait_for_function("() => window.__nmConsentRace.inFlight === 0", timeout=5_000)
+        # networkidle is declared only after Playwright has processed the finished events of the
+        # requests already sent, so no snapshot record is still pending when the next page loads.
+        page.wait_for_load_state("networkidle", timeout=5_000)
         return race_record
     finally:
         report["expect_consent_rejection"] = False
@@ -961,6 +991,107 @@ def _wait_page(page: Page, origin: str) -> None:
     page.locator('#source-cards[aria-busy="false"]').wait_for(timeout=6000)
 
 
+# Poll gate: a fetch wrapper shared by every page of a context. While "hold" is on, /api/snapshot
+# is answered locally from the last body already read, so no snapshot request can be in flight when
+# the next document of the same context starts (such a request is aborted by that navigation and
+# reported as a candidate). Nothing is removed from the app: only request timing is ordered.
+_POLL_GATE_JS = """() => {
+  if (window.__nmConsentRace) return;
+  const originalFetch = window.fetch.bind(window);
+  const state = {post: null, snapshots: [], hold: false, inFlight: 0, lastText: null};
+  window.__nmConsentRace = state;
+  window.fetch = async (input, init = {}) => {
+    const url = new URL(typeof input === 'string' ? input : input.url, window.location.href);
+    const method = String(
+      init.method || (input instanceof Request ? input.method : 'GET')
+    ).toUpperCase();
+    const startedAt = performance.now();
+    const isSnapshot = method === 'GET' && url.pathname === '/api/snapshot';
+    if (isSnapshot && state.hold && state.lastText !== null) {
+      return new Response(state.lastText, {
+        status: 200,
+        headers: {'Content-Type': 'application/json'}
+      });
+    }
+    if (method === 'POST' && url.pathname === '/api/consent') {
+      let payload = {};
+      try { payload = JSON.parse(init.body || '{}'); } catch {}
+      state.post = {
+        startedAt,
+        completedAt: null,
+        status: null,
+        source: payload.source,
+        enabled: payload.enabled
+      };
+    }
+    let response;
+    if (isSnapshot) state.inFlight += 1;
+    try {
+      response = await originalFetch(input, init);
+      if (isSnapshot) {
+        // Read the whole body here, then hand the app an in-memory copy.
+        const text = await response.text();
+        const data = JSON.parse(text);
+        if (response.ok) state.lastText = text;
+        state.snapshots.push({
+          startedAt,
+          completedAt: performance.now(),
+          status: response.status,
+          consent: data.sources?.claude?.consent
+        });
+        response = new Response(text, {
+          status: response.status,
+          statusText: response.statusText,
+          headers: response.headers
+        });
+      }
+    } finally {
+      if (isSnapshot) state.inFlight -= 1;
+    }
+    if (method === 'POST' && url.pathname === '/api/consent' && state.post) {
+      state.post.status = response.status;
+      state.post.completedAt = performance.now();
+    }
+    return response;
+  };
+}"""
+_POLL_HOLD_ON_JS = "() => { if (window.__nmConsentRace) window.__nmConsentRace.hold = true; }"
+_POLL_HOLD_OFF_JS = "() => { if (window.__nmConsentRace) window.__nmConsentRace.hold = false; }"
+_POLL_IDLE_JS = "() => !window.__nmConsentRace || window.__nmConsentRace.inFlight === 0"
+_DOMCONTENT = "domcontentloaded"
+
+
+def _quiesced(context, action):
+    """Run a navigation of this context with no snapshot poll in flight on any of its pages."""
+    pages = [page for page in context.pages if not page.is_closed()]
+    for page in pages:
+        page.evaluate(_POLL_GATE_JS)
+    for page in pages:
+        page.evaluate(_POLL_HOLD_ON_JS)
+    try:
+        for page in pages:
+            page.wait_for_function(_POLL_IDLE_JS, timeout=10_000)
+        for page in pages:
+            page.wait_for_load_state("networkidle", timeout=10_000)
+        return action()
+    finally:
+        for page in pages:
+            if page.is_closed():
+                continue
+            try:
+                page.evaluate(_POLL_HOLD_OFF_JS)
+            except Exception:  # the page was replaced by the navigation; nothing is held there
+                pass
+
+
+def _quiesced_wait_page(page: Page, url: str) -> None:
+    _quiesced(page.context, lambda: _wait_page(page, url))
+
+
+def _quiesced_reload(page: Page) -> None:
+    _quiesced(page.context, lambda: page.reload(wait_until=_DOMCONTENT))
+
+
 def _wait_until(predicate, label: str, timeout: float = 5.0) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -994,8 +1125,14 @@ def _assert_chart_sections(page: Page, report: dict, label: str, *, expect_serie
     _wait_until(lambda: tip.is_visible(), f"{label} hover tooltip")
     assert "tokens" in tip.inner_text()
     page.mouse.move(0, 0)
-    bar.focus()
-    _wait_until(lambda: tip.is_visible(), f"{label} keyboard-focus tooltip")
+    # Bars are not keyboard stops (no focusable element inside the aria-hidden drawing); the same
+    # values are in the accessible table, which keyboard and screen-reader users read instead.
+    assert not bar.evaluate("el => el.hasAttribute('tabindex')"), "bar must not be focusable"
+    hourly_table = page.locator("#chart-hourly table")
+    assert hourly_table.count() == 1
+    assert hourly_table.locator("tbody tr").count() == 24
+    header_text = hourly_table.locator("thead").inner_text()
+    assert "Hora" in header_text and "Tokens" in header_text, header_text
     page.evaluate("() => document.activeElement && document.activeElement.blur()")
     palette = "getComputedStyle(document.documentElement).getPropertyValue('--chart-1').trim()"
     previous_theme = page.evaluate("document.documentElement.dataset.theme")
@@ -1007,7 +1144,8 @@ def _assert_chart_sections(page: Page, report: dict, label: str, *, expect_serie
     assert dark_color and light_color and dark_color != light_color, (dark_color, light_color)
     report["assertions"].append(
         f"{label}: SVG daily/donut/hourly/mix present; KPIs 5; unavailable hours marked; "
-        "hover and keyboard-focus tooltips; chart palette changes between themes"
+        "hover tooltips; bars not focusable; values in accessible table; "
+        "chart palette changes between themes"
     )
 
 
@@ -1273,9 +1411,9 @@ def _series_layout_gate(browser, origin: str, report: dict) -> None:
                             status=200, content_type="application/json", body=snapshot_body
                         ),
                     )
-                    _wait_page(page, origin)
+                    _quiesced_wait_page(page, origin)
                     page.get_by_label("Tema").select_option(theme)
-                    page.reload(wait_until="domcontentloaded")
+                    _quiesced_reload(page)
                     page.locator('#source-cards[aria-busy="false"]').wait_for(timeout=6000)
                     page.get_by_text("Consumo por modelo", exact=True).first.click()
                     history_select = page.locator("select").filter(
@@ -1302,6 +1440,20 @@ def _series_layout_gate(browser, origin: str, report: dict) -> None:
                         assert host.locator("svg").first.get_attribute("aria-hidden") == "true", (
                             chart_id
                         )
+                        assert host.get_by_role("table").evaluate(
+                            "el => !el.closest('[aria-hidden=\"true\"]')"
+                        ), chart_id
+                    # Nothing focusable may live inside aria-hidden content (no focus traps or
+                    # invisible tab stops); the sr-only tables stay reachable for assistive tech.
+                    focusable_in_hidden = page.evaluate(
+                        """() => [...document.querySelectorAll('[aria-hidden="true"] *')].filter(
+                          (el) => el.matches(
+                            '[tabindex]:not([tabindex="-1"]), a[href], button, input, ' +
+                            'select, textarea'
+                          )
+                        ).length"""
+                    )
+                    assert focusable_in_hidden == 0, (theme, zoom, focusable_in_hidden)
                     measured = page.evaluate(_SCROLL_OVERFLOW_JS)
                     dpr = page.evaluate("devicePixelRatio")
                     document_overflow = max(
@@ -1450,7 +1602,7 @@ def _agy_card_gate(browser, origin: str, output_dir: Path, report: dict) -> None
         page_errors: list[str] = []
         page.on("response", lambda r: seen_responses.append(f"{r.status} {urlsplit(r.url).path}"))
         page.on("pageerror", lambda exc: page_errors.append(str(exc)[:160]))
-        _wait_page(page, origin)
+        _quiesced_wait_page(page, origin)
         card = page.locator('[data-source="antigravity"]')
         try:
             card.wait_for(timeout=6000)
@@ -1481,7 +1633,7 @@ def _agy_card_gate(browser, origin: str, output_dir: Path, report: dict) -> None
         card.screenshot(path=str(output_dir / "agy-card-valid.png"))
 
         current["body"] = json.dumps(_agy_snapshot(now, expired=True))
-        page.reload(wait_until="domcontentloaded")
+        _quiesced_reload(page)
         card.wait_for(timeout=6000)
         _wait_until(lambda: "Quota expirada" in card.inner_text(), "agy expired label", 6.0)
         expired_text = card.inner_text()
@@ -1509,6 +1661,31 @@ def _agy_card_gate(browser, origin: str, output_dir: Path, report: dict) -> None
         assert post["method"] == "POST", post
         assert post["body"] == {"source": "antigravity"}, post
         assert post["csrf_header"] is True, post
+        # Reopened app: no remembered quota or observation time, but local discovery found the
+        # executable. The footer comes from discovery; no quota value is shown from memory.
+        reopened = _agy_snapshot(now, expired=True)
+        agy_reopened = reopened["sources"]["antigravity"]
+        agy_reopened.update(
+            {
+                "status": "unknown",
+                "status_label": "Desconhecido",
+                "quotas": [],
+                "cli_quota_last_observed_at": None,
+                "refresh_available": True,
+            }
+        )
+        current["body"] = json.dumps(reopened)
+        _quiesced_reload(page)
+        card.wait_for(timeout=6000)
+        _wait_until(
+            lambda: "Fonte local detectada" in card.locator(".card-foot").inner_text(),
+            "agy reopened footer from discovery",
+            6.0,
+        )
+        reopened_text = card.inner_text()
+        assert "Instalação desconhecida" not in card.locator(".card-foot").inner_text()
+        assert "40%" not in reopened_text, reopened_text
+        assert "gemini-2.5-pro" not in reopened_text, reopened_text
         report["agy_card_gate"] = {
             "valid_age_visible": True,
             "expired_label_visible": True,
@@ -1586,7 +1763,7 @@ def _source_display_gate(browser, output_dir: Path, report: dict) -> None:
                     "request",
                     lambda r: external.append(r.url) if not r.url.startswith(origin) else None,
                 )
-                _wait_page(page, origin)
+                _quiesced_wait_page(page, origin)
                 page.evaluate(
                     "zoom => { document.documentElement.style.zoom = String(zoom); }", zoom
                 )
@@ -1651,14 +1828,14 @@ def _source_display_gate(browser, output_dir: Path, report: dict) -> None:
                 _wait_until(lambda: card_count(page) == 3, "all shown again", 6.0)
                 measure(page, zoom, zoom, f"restored-z{tag}")
                 if zoom == 1:
-                    page.reload(wait_until="domcontentloaded")
+                    _quiesced_reload(page)
                     page.wait_for_selector("fieldset.display-control [data-display='codex']")
                     _wait_until(lambda: card_count(page) == 3, "restored after reload", 6.0)
 
                 # Persistence: hide codex, reload, still hidden; then restore for next zoom.
                 theme_box(page, "codex").uncheck()
                 _wait_until(lambda: card_count(page) == 2, "codex hidden before reload", 6.0)
-                page.reload(wait_until="domcontentloaded")
+                _quiesced_reload(page)
                 page.wait_for_selector("fieldset.display-control [data-display='codex']")
                 _wait_until(lambda: card_count(page) == 2, "codex hidden after reload", 6.0)
                 assert not theme_box(page, "codex").is_checked()
@@ -2391,7 +2568,7 @@ def main(argv: list[str] | None = None) -> int:
                     correlator,
                     main_context_id,
                 )
-                _wait_page(page, dashboard.url)
+                _quiesced_wait_page(page, dashboard.url)
                 _fixture_overlay(page)
                 mark_phase("initial_dashboard_ready")
                 assert call_counts == dict.fromkeys(call_counts, 0)
@@ -2452,7 +2629,7 @@ def main(argv: list[str] | None = None) -> int:
                     "refresh refusal distinguishes missing opt-in in API and UI without source I/O"
                 )
 
-                page.reload(wait_until="domcontentloaded")
+                _quiesced_reload(page)
                 page.locator('#source-cards[aria-busy="false"]').wait_for(timeout=6000)
                 checkbox = page.get_by_label("Permitir consulta de quota oficial: Claude Code")
                 assert not checkbox.is_checked()
@@ -2502,7 +2679,7 @@ def main(argv: list[str] | None = None) -> int:
                 # Theme/period are visual preferences; reload proves persistence and no source I/O.
                 page.get_by_label("Tema").select_option("light")
                 page.get_by_label("Período").select_option("history")
-                page.reload(wait_until="domcontentloaded")
+                _quiesced_reload(page)
                 page.locator('#source-cards[aria-busy="false"]').wait_for(timeout=6000)
                 _fixture_overlay(page)
                 assert page.locator("html").get_attribute("data-theme") == "light"
@@ -2561,7 +2738,9 @@ def main(argv: list[str] | None = None) -> int:
                     correlator,
                     main_context_id,
                 )
-                _wait_page(second_tab, dashboard.url)
+                _quiesced_wait_page(second_tab, dashboard.url)
+                # Release the poll hold set at the end of the delayed-rejection scene.
+                page.evaluate("() => { window.__nmConsentRace.hold = false; }")
                 csrf = second_tab.evaluate(
                     "async () => (await (await fetch('/api/bootstrap')).json()).csrf"
                 )
@@ -2819,7 +2998,7 @@ def main(argv: list[str] | None = None) -> int:
                     ),
                     "fresh Antigravity near-zero quota publication",
                 )
-                page.reload(wait_until="domcontentloaded")
+                _quiesced_reload(page)
                 page.locator('#source-cards[aria-busy="false"]').wait_for(timeout=6000)
                 _fixture_overlay(page)
                 page.locator("article[aria-label='Antigravity'] .quota-line strong").filter(
@@ -2867,7 +3046,7 @@ def main(argv: list[str] | None = None) -> int:
                     ),
                     "fresh Antigravity zero fixture restoration",
                 )
-                page.reload(wait_until="domcontentloaded")
+                _quiesced_reload(page)
                 page.locator('#source-cards[aria-busy="false"]').wait_for(timeout=6000)
                 _fixture_overlay(page)
                 assert (
@@ -2964,7 +3143,7 @@ def main(argv: list[str] | None = None) -> int:
                     page.get_by_label("Período").select_option(selected_period)
                     assert page.get_by_label("Período").input_value() == selected_period
                     assert "gemini-2.5-flash" in page.locator("#model-rows").inner_text()
-                page.reload(wait_until="domcontentloaded")
+                _quiesced_reload(page)
                 page.locator('#source-cards[aria-busy="false"]').wait_for(timeout=6000)
                 _fixture_overlay(page)
                 assert page.get_by_label("Período").input_value() == "history"
@@ -3112,7 +3291,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 immediate = dashboard.service.get_snapshot()["sources"]["claude"]
                 assert immediate["quotas"] == []
-                page.reload(wait_until="domcontentloaded")
+                _quiesced_reload(page)
                 page.locator('#source-cards[aria-busy="false"]').wait_for(timeout=6000)
                 _fixture_overlay(page)
                 assert (
@@ -3231,9 +3410,9 @@ def main(argv: list[str] | None = None) -> int:
                                 correlator,
                                 matrix_context_id,
                             )
-                            _wait_page(matrix_page, dashboard.url)
+                            _quiesced_wait_page(matrix_page, dashboard.url)
                             matrix_page.get_by_label("Tema").select_option(theme)
-                            matrix_page.reload(wait_until="domcontentloaded")
+                            _quiesced_reload(matrix_page)
                             matrix_page.locator('#source-cards[aria-busy="false"]').wait_for(
                                 timeout=6000
                             )
