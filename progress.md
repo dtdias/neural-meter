@@ -1,5 +1,20 @@
 # Progresso - NeuralMeter v1.0
 
+## Correção HUD — fontes exibidas (fix/hud-resize) — 2026-12-09 — APROVADO COM RESSALVAS pelo supervisor
+
+- [x] 2026-12-09 — Colunas, largura e rolagem do HUD expandido ao mudar fontes exibidas. `hud.py`: stretch de colunas zerado em todos os slots (antes só as visíveis, sobrava coluna vazia); largura = colunas visíveis × largura mínima de card + gaps, piso 720 só com 3 fontes; altura pelo conteúdo com `heightForWidth`, área de cards com `setFixedHeight` e scroll voltando ao topo quando a chave de layout muda. Testes: `tests/hud_layout_probe.py` (subprocesso, `show()`, `QT_QPA_PLATFORM=windows`, `QT_SCALE_FACTOR` 1/1,25/1,5, área fixa via `NM_PROBE_AREA_HEIGHT`) e `tests/test_hud_layout_resize.py` (21 + ancoragem à direita 2→3→2 + scroll).
+- Prova de vermelho (HEAD 30dc303 com os mesmos testes, worktree temporário): 24 falhas, incluindo coluna vazia (`right_gap` 242 px) em 1/1,25/1,5 e offset de rolagem `58` de `104` após ocultar fonte. Nota: o caso de ancoragem à direita já passava no HEAD para a borda direita; falhou só na asserção de coluna vazia do mesmo teste. Logo é guarda de regressão, não prova de defeito corrigido.
+- Item "fundo do cartão além da borda arredondada": NÃO reproduzido (`grab()` em DPR 1 e 1,5 mostra cantos com alpha 237, perto do fundo do HUD). Provavelmente consequência do corte/scroll do cartão, sem causa provada. Não corrigido como item separado; captura do usuário em tela cheia pendente.
+- Limites: captura por `grab()` (não screenshot de tela); DPI simulado por `QT_SCALE_FACTOR`, não DPI físico; testes no Windows real, skip fora de win32.
+
+## Publicação 0.4.4 — 2026-12-09 — PUBLICADA
+
+- PRs: #55 `chore/release-0.4.4` → `dev` (merge `f57dc2d`, commit `628b53e`); #56 `dev` → `main` (merge `30dc303`). `dev` fast-forward até `30dc303`; `main` em `30dc303`.
+- Tag anotada `v0.4.4` (objeto `7178d6f51c06a6d1f39a7ff4faa3c436b200451c`) em `30dc303`. Release: https://github.com/dtdias/neural-meter/releases/tag/v0.4.4 (`Latest`). Branch `chore/release-0.4.4` apagada.
+- Hashes: `NeuralMeter.exe` 49 185 169 bytes `72b704063eea6bf306577f874ef1285ada25b040ce558c863db3cb7e4cccc096`; `NeuralMeter-Setup-0.4.4.exe` 50 671 693 bytes `2192cc8db219883107d43ce9b8638d9e81abdd2edf414a044aeca95b50911e94`; `SHA256SUMS.txt` `ee4c4fe8edab28f14f77fe23d0476970c79c71f11530499a64605c8c12dd9c45`. Pós-download: MATCH. Botão de download no README: 302 → 206.
+- Correção de regressão do AGY (`ide_not_found` rebaixava `installed`) em `web.py` `_publish`, antes da release; coberta por `tests/test_agy_installed_ide_cycle.py`.
+- Limites: gate de poll do E2E consome corpo do snapshot (resposta cortada não exercitada); usuário só-teclado perde valor por barra (tabela sr-only e tooltip por hover).
+
 ## Release 0.4.4 — VEREDITO APROVADO — 2026-12-09
 
 - Supervisor: APROVADO para release 0.4.4. Usuário autorizou publicar (commit, PR dev, PR main, tag `v0.4.4`, Release).
