@@ -265,7 +265,7 @@ def run_smoke(
             }
         )
         started = datetime.now(UTC).isoformat(timespec="milliseconds")
-        launcher = subprocess.Popen(
+        launcher = perf_check.win_job.spawn_in_job(
             argv,
             cwd=exe.parent,
             env=env,

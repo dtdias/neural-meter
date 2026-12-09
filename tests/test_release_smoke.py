@@ -209,7 +209,9 @@ def test_unknown_owned_child_fails_smoke_and_preserves_scratch(
         kwargs["stdout"].flush()
         return launcher
 
-    monkeypatch.setattr(release_smoke.subprocess, "Popen", fake_popen)
+    # The launcher is started through the Job Object wrapper; this fake has no job (the legacy
+    # parent-link path), so these tests keep exercising the unknown-ownership handling.
+    monkeypatch.setattr(release_smoke.perf_check.win_job, "spawn_in_job", fake_popen)
 
     def fake_ready(
         _launcher, ready_file: Path, nonce: str, _psutil, records: dict, **_kwargs

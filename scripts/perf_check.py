@@ -18,6 +18,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+import win_job  # noqa: E402
+
 USS_LIMIT_MB = 50.0
 CPU_LIMIT_PCT = 1.0
 LATENCY_P95_LIMIT_MS = 100.0
@@ -113,7 +118,32 @@ def measure_loopback_snapshot_latency(dashboard_url: str, samples: int = 30) -> 
     return timings
 
 
+def _pin_job_members(launcher, records: dict, psutil_module) -> None:
+    """Pin every live member of the launcher's Job Object (descendants included)."""
+    try:
+        pids = launcher.members()
+    except Exception as exc:  # JobUnavailableError or OS failure: fail closed
+        raise OwnedTreeUnknownError(launcher.pid, "job membership query") from exc
+    for pid in pids:
+        if pid in records:
+            continue
+        try:
+            process = psutil_module.Process(pid)
+            created_at = process.create_time()
+        except psutil_module.NoSuchProcess:
+            continue
+        except Exception as exc:
+            raise OwnedTreeUnknownError(pid, "job member identity lookup") from exc
+        records.setdefault(pid, (created_at, process))
+
+
 def _record_owned_tree(launcher, records: dict, psutil_module) -> None:
+    if hasattr(launcher, "members"):
+        # Job-bound launcher: the Job Object is the ownership source. Descendants stay in the job
+        # after the launcher exits early, so no parent-child enumeration is needed (or allowed to
+        # fail the run) here.
+        _pin_job_members(launcher, records, psutil_module)
+        return
     root_pid = launcher.pid
     if launcher.poll() is not None:
         if records:
@@ -286,6 +316,24 @@ def _terminate_owned_tree(launcher, records: dict, psutil_module) -> None:
         root.kill()
         launcher.wait(timeout=5)
         launcher.wait(timeout=5)
+    if hasattr(launcher, "terminate_job"):
+        _finish_job(launcher)
+
+
+def _finish_job(launcher) -> None:
+    """Terminate only this launcher's Job Object, prove it is empty, then release the handles."""
+    try:
+        launcher.terminate_job()
+        deadline = time.monotonic() + 5
+        remaining = launcher.members()
+        while remaining and time.monotonic() < deadline:
+            time.sleep(0.05)
+            remaining = launcher.members()
+    except Exception as exc:
+        raise OwnedTreeUnknownError(launcher.pid, "job termination") from exc
+    if remaining:
+        raise OwnedTreeUnknownError(remaining[0], "job member alive after job termination")
+    launcher.close()
 
 
 def measure_idle_resources(
@@ -326,7 +374,7 @@ def measure_idle_resources(
             env["QT_QPA_FONTDIR"] = str(windows_fonts)
         records: dict = {}
         with stderr_path.open("wb") as stderr_stream:
-            launcher = subprocess.Popen(
+            launcher = win_job.spawn_in_job(
                 [sys.executable, "-m", "neuralmeter", "--port", "0", "--no-browser"],
                 env=env,
                 stdout=subprocess.DEVNULL,
