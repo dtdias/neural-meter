@@ -75,7 +75,7 @@ def test_release_metadata_versions_match_source_and_lock() -> None:
     )
     version = project["project"]["version"]
 
-    assert version == "0.4.4"
+    assert version == "0.4.5"
     assert f'__version__ = "{version}"' in source_version
     assert editable["version"] == version
 
@@ -168,6 +168,28 @@ def test_release_notes_0_4_4_are_functional_and_complete() -> None:
         assert banned not in notes.casefold(), banned
 
 
+def test_release_notes_0_4_5_are_functional_and_complete() -> None:
+    notes = (RELEASE_NOTES_DIR / "RELEASE_NOTES_0.4.5.md").read_text(encoding="utf-8")
+    assert notes.startswith("# NeuralMeter 0.4.5")
+    for required in (
+        "NeuralMeter-Setup-0.4.5.exe",
+        "NeuralMeter.exe",
+        "SHA-256",
+        "Instalação",
+        "Requisitos",
+        "HUD expandido",
+        "colunas dessas duas fontes",
+        "sem barra de rolagem",
+        "começa do topo",
+        "borda direita",
+    ):
+        assert required in notes, required
+    assert "@@" not in notes, "SHA-256 block must be filled before release"
+    assert "ressalva" not in notes.casefold()
+    for banned in ("experimental", "beta", "prévia", "candidata", "não foi publicada"):
+        assert banned not in notes.casefold(), banned
+
+
 def test_release_notes_live_in_docs_not_root() -> None:
     assert not list(ROOT.glob("RELEASE_NOTES_*.md")), (
         "release notes must live in docs/release-notes/"
@@ -182,6 +204,7 @@ def test_release_notes_live_in_docs_not_root() -> None:
         "0.4.2",
         "0.4.3",
         "0.4.4",
+        "0.4.5",
     ):
         assert (RELEASE_NOTES_DIR / f"RELEASE_NOTES_{version}.md").is_file(), version
 
