@@ -31,6 +31,12 @@ def _record_startup_failure(exc: BaseException) -> None:
     startup_log.record_failure(data_dir, exc)
 
 
+def _record_bind_failure(port: int, exc: OSError) -> None:
+    """Busy port: an explicit local message in startup-error.log (phase dashboard_bind)."""
+    detail = exc.strerror or type(exc).__name__
+    _record_startup_failure(OSError(f"Porta local {port} indisponível para o Dashboard: {detail}"))
+
+
 def _main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if "--self-test" in argv:
@@ -85,7 +91,8 @@ def _main(argv: list[str] | None = None) -> int:
         try:
             startup_log.set_phase("dashboard_bind")
             dashboard = LocalDashboard(port=port, service=service, owns_service=False)
-        except OSError:
+        except OSError as exc:
+            _record_bind_failure(port, exc)
             print(f"Porta local indisponível ({port}); escolha --port PORT ou --port 0.")
             return 2
         startup_log.set_phase("dashboard_start")

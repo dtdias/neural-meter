@@ -174,15 +174,12 @@ function renderCards(data) {
       const type = id === "claude" ? "Claude Code" : "Codex CLI";
       footer.textContent = `${source.consent ? "Quota autorizada" : "Quota desativada"} · ${historyState} · ${type}`;
     } else {
-      // A quota observed from the local CLI proves the source is installed, even after it expired.
-      const observedBefore = source.refresh_available === true && Boolean(source.cli_quota_last_observed_at);
-      const installation = observedBefore
+      // Installation comes from local discovery (executable found), never from remembered quota.
+      const installation = source.installed === true
         ? "Fonte local detectada"
-        : source.status === "unknown"
-          ? "Instalação desconhecida"
-          : source.installed === false
+        : source.installed === false
           ? "Fonte local não detectada"
-          : "Fonte local detectada";
+          : "Instalação desconhecida";
       const authentication = "Identidade de autenticação não exposta pelo serviço";
       const consentState = source.consent ? "Opt-in salvo" : "Opt-in desativado";
       footer.textContent = `${installation} · ${authentication} · ${consentState} · ${source.status_label || "Quota desconhecida"}`;

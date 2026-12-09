@@ -98,11 +98,16 @@ function clear(host) {
   host.replaceChildren();
 }
 
-function summary(host, label) {
-  // The host is a figure (not role=img) so the data table inside stays in the accessibility tree.
-  host.setAttribute("role", "figure");
-  host.setAttribute("aria-label", label);
-  // The drawing is decorative for assistive tech; the sr-only table carries the data.
+function summary(host, label, figure = true) {
+  // Drawing is decorative for assistive tech and never focusable (data is in the sr-only table,
+  // and values are shown on pointer hover). The host is a figure only when it has data to name.
+  if (figure) {
+    host.setAttribute("role", "figure");
+    host.setAttribute("aria-label", label);
+  } else {
+    host.removeAttribute("role");
+    host.removeAttribute("aria-label");
+  }
   for (const svg of host.querySelectorAll("svg")) svg.setAttribute("aria-hidden", "true");
 }
 
@@ -169,7 +174,7 @@ export function stackedBars(host, days, segments, { label, width = 720, height =
     const dayTotal = totals[index];
     if (dayTotal === null) {
       const tip = `${day.date}: indisponível (sem contagens)`;
-      svg.append(el("rect", { x, y: pad.top + innerH - 2, width: barW, height: 2, class: "unavailable", "data-tip": tip, tabindex: 0 }, [title(tip)]));
+      svg.append(el("rect", { x, y: pad.top + innerH - 2, width: barW, height: 2, class: "unavailable", "data-tip": tip }, [title(tip)]));
     }
     let cursor = pad.top + innerH;
     for (const segment of segments) {
@@ -179,7 +184,7 @@ export function stackedBars(host, days, segments, { label, width = 720, height =
       cursor -= h;
       const tip = `${day.date} · ${segment.label}: ${formatCount(value)}`;
       svg.append(
-        el("rect", { x, y: cursor, width: barW, height: Math.max(h, 0.5), fill: segment.color, class: "seg", "data-tip": tip, tabindex: 0, rx: 2 }, [title(tip)]),
+        el("rect", { x, y: cursor, width: barW, height: Math.max(h, 0.5), fill: segment.color, class: "seg", "data-tip": tip, rx: 2 }, [title(tip)]),
       );
     }
     if (index % Math.ceil(days.length / 6) === 0 || index === days.length - 1) {
@@ -222,7 +227,6 @@ export function donut(host, items, { label, center = "Total" } = {}) {
         "stroke-dasharray": `${length} ${circumference - length}`,
         "stroke-dashoffset": -offset,
         "data-tip": tip,
-        tabindex: 0,
       }, [title(tip)]),
     );
     offset += length;
@@ -234,6 +238,8 @@ export function donut(host, items, { label, center = "Total" } = {}) {
   wrap.append(svg);
   const legend = document.createElement("ul");
   legend.className = "legend";
+  // Legend repeats the sr-only table, so it stays out of the accessibility tree.
+  legend.setAttribute("aria-hidden", "true");
   for (const [index, item] of items.entries()) {
     const li = document.createElement("li");
     const swatch = document.createElement("span");
@@ -244,7 +250,7 @@ export function donut(host, items, { label, center = "Total" } = {}) {
   }
   wrap.append(legend);
   host.append(wrap);
-  summary(host, label);
+  summary(host, label, known.length > 0);
   appendTable(host, `${label} · dados tabulares`, ["Modelo", "Tokens"], items.map((item) => [item.label, formatCount(item.value)]));
 }
 
@@ -266,11 +272,11 @@ export function hourlyBars(host, hours, { label } = {}) {
     const w = slot * 0.7;
     const tip = `${String(hour.hour).padStart(2, "0")}h · ${value === null ? "indisponível" : formatCount(value)} tokens`;
     if (value === null) {
-      svg.append(el("rect", { x, y: pad.top + innerH - 2, width: w, height: 2, class: "unavailable", "data-tip": tip, tabindex: 0 }, [title(tip)]));
+      svg.append(el("rect", { x, y: pad.top + innerH - 2, width: w, height: 2, class: "unavailable", "data-tip": tip }, [title(tip)]));
       return;
     }
     const h = Math.max((value / max) * innerH, value > 0 ? 1 : 0);
-    svg.append(el("rect", { x, y: pad.top + innerH - h, width: w, height: h, class: "seg", fill: "var(--chart-1)", rx: 2, "data-tip": tip, tabindex: 0 }, [title(tip)]));
+    svg.append(el("rect", { x, y: pad.top + innerH - h, width: w, height: h, class: "seg", fill: "var(--chart-1)", rx: 2, "data-tip": tip }, [title(tip)]));
     if (index % 3 === 0) {
       svg.append(el("text", { x: x + w / 2, y: height - 6, "text-anchor": "middle", class: "axis" }, [document.createTextNode(String(index).padStart(2, "0"))]));
     }
