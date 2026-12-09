@@ -23,6 +23,21 @@ QUOTA_VISIBILITY_DEFAULTS = {
     "codex_cli_secondary": True,
     "antigravity": True,
 }
+DISPLAYED_SOURCE_IDS = ("claude", "codex", "antigravity")
+
+
+def parse_displayed_sources(raw) -> dict[str, bool]:
+    """Visual preference only: which provider cards to show. Missing/invalid -> shown.
+
+    Hiding a source never revokes consent, stops collection or clears data.
+    """
+    raw = raw if isinstance(raw, dict) else {}
+    return {
+        source: raw[source] if isinstance(raw.get(source), bool) else True
+        for source in DISPLAYED_SOURCE_IDS
+    }
+
+
 MAX_QUOTA_OVERRIDES = 256
 MAX_SETTINGS_BYTES = 64 * 1024
 QUOTA_DYNAMIC_KEY_PATTERN = re.compile(r"(?:codex_cli|antigravity)_[a-z0-9_-]{1,128}")
