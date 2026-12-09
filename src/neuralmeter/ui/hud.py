@@ -308,6 +308,7 @@ class HudWindow(QWidget):
         # Visual preference only: which provider cards are shown (never consent).
         self._displayed_sources = parse_displayed_sources(None)
         self._narrow_header_active = False
+        self._expanded_layout_key: tuple | None = None
         self._compact_groups: dict[str, QWidget] = {}
         self._status_layout_pending = False
         self._quota_visibility = {
@@ -632,6 +633,38 @@ class HudWindow(QWidget):
     def _visible_provider_keys(self) -> list[str]:
         return [key for key in self.provider_cards if self._displayed_sources.get(key, True)]
 
+    def _expanded_cards_width(self) -> int:
+        """Width the visible columns need: columns x minimum card width + gaps."""
+        visible = max(1, len(self._visible_provider_keys()))
+        columns = max(1, min(self._expanded_columns, visible))
+        spacing = self._expanded_card_grid.spacing()
+        card_width = max(1, self._minimum_expanded_card_width())
+        return columns * card_width + (columns - 1) * spacing
+
+    def _expanded_fixed_height(self, page_layout) -> int:
+        """Height of the expanded page except the cards area (header, empty-state rows, gaps)."""
+        if page_layout is None:
+            return 0
+        margins = page_layout.contentsMargins()
+        scroll_visible = not self._expanded_cards_scroll.isHidden()
+        others = 0
+        visible_items = 1 if scroll_visible else 0
+        for index in range(page_layout.count()):
+            item = page_layout.itemAt(index)
+            if item is None or item.isEmpty() or item.widget() is self._expanded_cards_scroll:
+                continue
+            others += item.sizeHint().height()
+            visible_items += 1
+        gaps = max(0, visible_items - 1) * page_layout.spacing()
+        return margins.top() + margins.bottom() + others + gaps
+
+    def _expanded_cards_height(self, width: int) -> int:
+        """Height the cards need at this width (word-wrapped labels grow with narrower widths)."""
+        layout = self._expanded_card_grid
+        if layout.hasHeightForWidth():
+            return max(0, layout.heightForWidth(width))
+        return max(0, layout.sizeHint().height())
+
     def _place_expanded_cards(self, columns: int) -> None:
         while self._expanded_card_grid.count():
             self._expanded_card_grid.takeAt(0)
@@ -642,8 +675,11 @@ class HudWindow(QWidget):
             self._expanded_card_grid.addWidget(
                 self.provider_cards[key], index // columns, index % columns
             )
-        for column in range(max(1, len(visible))):
-            self._expanded_card_grid.setColumnStretch(column, int(column < columns))
+        # Reset every provider slot, not only the visible ones: a column left stretched
+        # by an earlier, wider layout would take the spare width as an empty column.
+        used = min(columns, len(visible))
+        for column in range(len(self.provider_cards)):
+            self._expanded_card_grid.setColumnStretch(column, int(column < used))
 
     def _reflow_expanded_cards(self, available_width: int) -> None:
         spacing = self._expanded_card_grid.spacing()
@@ -1370,20 +1406,32 @@ class HudWindow(QWidget):
                 scroll.setMinimumHeight(content.sizeHint().height())
             if page_layout is not None:
                 page_layout.activate()
-            self._expanded_cards_content.adjustSize()
-            cards_hint_height = self._expanded_cards_content.sizeHint().height()
-            page_hint_height = page.sizeHint().height()
-            scroll_hint_height = self._expanded_cards_scroll.sizeHint().height()
-            fixed_height = max(0, page_hint_height - scroll_hint_height)
-            cards_height = min(cards_hint_height, max(0, height_limit - fixed_height))
-            self._expanded_cards_scroll.setMinimumHeight(cards_height)
-            if page_layout is not None:
-                page_layout.activate()
-            hint = page.sizeHint()
-        width = min(max(minimum_width, hint.width()), max(1, width_limit))
-        height_hint = page.heightForWidth(width) if page.hasHeightForWidth() else hint.height()
-        height = min(max(hint.height(), height_hint), max(1, height_limit))
-        size = (width, height)
+            # Width follows the visible columns (no empty column). The full 3-source
+            # layout keeps its historical default width; fewer sources use only their content.
+            content_width = max(self._header_grid.sizeHint().width(), self._expanded_cards_width())
+            all_sources = len(self._visible_provider_keys()) == len(self.provider_cards)
+            width = min(
+                max(content_width + horizontal_margins, EXPANDED_MIN_WIDTH if all_sources else 0),
+                max(1, width_limit),
+            )
+            inner_width = max(1, width - horizontal_margins)
+            cards_height = self._expanded_cards_height(inner_width)
+            fixed_height = self._expanded_fixed_height(page_layout)
+            height = min(fixed_height + cards_height, max(1, height_limit))
+            # The cards scroll only when the work area cannot hold them.
+            scroll_height = max(0, height - fixed_height)
+            self._expanded_cards_scroll.setFixedHeight(scroll_height)
+            layout_key = (self._expanded_columns, inner_width, cards_height, scroll_height)
+            if layout_key != self._expanded_layout_key:
+                self._expanded_layout_key = layout_key
+                # The offset referred to the previous layout; show the cards from the top again.
+                self._expanded_cards_scroll.verticalScrollBar().setValue(0)
+            size = (width, height)
+        else:
+            width = min(max(minimum_width, hint.width()), max(1, width_limit))
+            height_hint = page.heightForWidth(width) if page.hasHeightForWidth() else hint.height()
+            height = min(max(hint.height(), height_hint), max(1, height_limit))
+            size = (width, height)
         old_size = (self.width(), self.height())
         if old_size != size:
             if self.isVisible():
