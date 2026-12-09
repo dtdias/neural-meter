@@ -59,6 +59,7 @@ class QuotaVisibilityDialog(QDialog):
         display_note.setWordWrap(True)
         display_layout.addWidget(display_note)
         shown = parse_displayed_sources(displayed)
+        self._displayed_initial = dict(shown)
         self.display_checkboxes: dict[str, QCheckBox] = {}
         for key, label in DISPLAY_SOURCE_LABELS:
             box = QCheckBox(label)
@@ -150,3 +151,11 @@ class QuotaVisibilityDialog(QDialog):
 
     def displayed_selection(self) -> dict[str, bool]:
         return {key: box.isChecked() for key, box in self.display_checkboxes.items()}
+
+    def changed_displayed_sources(self) -> dict[str, bool]:
+        """Only the sources the user toggled in this dialog (vs. the state when it opened)."""
+        return {
+            key: box.isChecked()
+            for key, box in self.display_checkboxes.items()
+            if box.isChecked() != self._displayed_initial[key]
+        }

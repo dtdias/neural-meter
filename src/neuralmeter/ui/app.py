@@ -721,6 +721,7 @@ def _run_shared_app(argv: list[str] | None, service, dashboard) -> int:
             report_settings_error()
 
     def set_display_source_map(value: dict) -> None:
+        # Partial update: the service merges it into its current state (no stale overwrite).
         try:
             service.set_displayed_sources(dict(value))
         except (OSError, RuntimeError, ValueError):
@@ -866,6 +867,8 @@ def _run_shared_app(argv: list[str] | None, service, dashboard) -> int:
         on_open_dashboard=open_dashboard if dashboard is not None else None,
         displayed_sources=dict(service.displayed_sources),
         on_displayed_sources_changed=lambda value: set_display_source_map(value),
+        # Read the service when the dialog opens; the cached copy can be stale.
+        get_displayed_sources=lambda: dict(service.displayed_sources),
     )
     startup_log.set_phase("tray_show")
     if tray_ok:
