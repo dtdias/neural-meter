@@ -1524,6 +1524,188 @@ def _agy_card_gate(browser, origin: str, output_dir: Path, report: dict) -> None
         context.close()
 
 
+def _source_display_gate(browser, output_dir: Path, report: dict) -> None:
+    """Visual source display: hiding never changes consent, readers or stored data.
+
+    Real LocalDashboard on a temporary settings file, no consent granted (no provider reads).
+    Checks: card/history/empty-state behavior, both toggle locations in sync, persistence after
+    reload, consent unchanged, no external requests, and no horizontal overflow at the zoom/DPR
+    matrix (CSS zoom via documentElement.style.zoom; not browser-toolbar zoom).
+    """
+    data_dir = output_dir / "display-data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    settings_file = data_dir / "settings.json"
+    dashboard = LocalDashboard(port=0, data_dir=data_dir)
+    dashboard.start(open_browser=False)
+    origin = dashboard.url
+    external: list[str] = []
+    overflow_log: list[dict] = []
+    try:
+        consent_before = dashboard.service.get_snapshot()["sources"]["codex"]["consent"]
+        flags_before = {
+            key: dashboard.service.settings.get(key)
+            for key in ("claude_cli_enabled", "codex_cli_enabled", "antigravity_auto_enabled")
+        }
+
+        def measure(page, zoom: float, dpr: float, label: str) -> None:
+            dims = page.evaluate(
+                """() => {
+                  const d = document.documentElement;
+                  return { documentWidth: d.scrollWidth, documentClientWidth: d.clientWidth,
+                           cssZoom: getComputedStyle(d).zoom };
+                }"""
+            )
+            overflow = max(0, dims["documentWidth"] - dims["documentClientWidth"])
+            overflow_log.append({"label": label, "zoom": zoom, "overflow_px": overflow, **dims})
+            _assert_horizontal_overflow(
+                overflow,
+                measurement="document",
+                css_zoom=zoom,
+                dpr=dpr,
+                diagnostics=dims,
+            )
+
+        def card_count(page) -> int:
+            return page.locator("#source-cards > *").count()
+
+        def theme_box(page, provider: str):
+            return page.locator(f"fieldset.display-control [data-display='{provider}']")
+
+        def consent_row_box(page, provider: str):
+            return page.locator(f"#consent-controls input[data-display='{provider}']")
+
+        def run_combo(zoom: float, target_w: int, target_h: int) -> None:
+            context = browser.new_context(
+                viewport={"width": round(target_w / zoom), "height": round(target_h / zoom)},
+                device_scale_factor=zoom,
+            )
+            try:
+                context.set_default_timeout(15_000)
+                page = context.new_page()
+                page.on(
+                    "request",
+                    lambda r: external.append(r.url) if not r.url.startswith(origin) else None,
+                )
+                _wait_page(page, origin)
+                page.evaluate(
+                    "zoom => { document.documentElement.style.zoom = String(zoom); }", zoom
+                )
+                page.wait_for_selector("fieldset.display-control [data-display='codex']")
+                _wait_until(lambda: card_count(page) == 3, "three cards shown", 6.0)
+                tag = str(zoom).replace(".", "_")
+                measure(page, zoom, zoom, f"all-shown-z{tag}")
+
+                theme_box(page, "codex").uncheck()
+                _wait_until(lambda: card_count(page) == 2, "codex hidden: two cards", 6.0)
+                _wait_until(
+                    lambda: not consent_row_box(page, "codex").is_checked(),
+                    "consent-row mirror off",
+                    6.0,
+                )
+                assert page.locator("#source-cards [data-source='codex']").count() == 0
+                assert page.locator("#history-source option[value='codex_history']").evaluate(
+                    "el => el.disabled"
+                )
+                assert page.locator("#history-source").input_value() != "codex_history"
+                measure(page, zoom, zoom, f"codex-hidden-z{tag}")
+                if zoom == 1:
+                    page.screenshot(path=str(output_dir / "dashboard-codex-hidden.png"))
+                    page.locator("fieldset.display-control").screenshot(
+                        path=str(output_dir / "dashboard-display-group.png")
+                    )
+
+                theme_box(page, "claude").uncheck()
+                theme_box(page, "antigravity").uncheck()
+                _wait_until(
+                    lambda: "Nenhuma fonte exibida" in page.locator("#source-cards").inner_text(),
+                    "all hidden: empty state",
+                    6.0,
+                )
+                empty_text = page.locator("#source-cards").inner_text()
+                assert "Nenhuma fonte exibida" in empty_text, empty_text
+                choose = page.get_by_role("button", name="Escolher fontes exibidas")
+                assert choose.is_visible()
+                assert page.locator("#charts").is_hidden()
+                assert page.locator("#models").is_hidden()
+                measure(page, zoom, zoom, f"all-hidden-z{tag}")
+                if zoom == 1:
+                    page.screenshot(path=str(output_dir / "dashboard-all-hidden.png"))
+                choose.click()
+                assert page.evaluate("document.activeElement.dataset.display") == "claude"
+
+                # Reverse via the consent-row mirror (second toggle location).
+                consent_row_box(page, "claude").check()
+                _wait_until(
+                    lambda: (
+                        theme_box(page, "claude").is_checked()
+                        and "Nenhuma fonte exibida"
+                        not in page.locator("#source-cards").inner_text()
+                    ),
+                    "claude back via mirror",
+                    6.0,
+                )
+                _wait_until(lambda: card_count(page) == 1, "only claude card", 6.0)
+                assert theme_box(page, "claude").is_checked()
+                for provider in ("codex", "antigravity"):
+                    consent_row_box(page, provider).check()
+                _wait_until(lambda: card_count(page) == 3, "all shown again", 6.0)
+                measure(page, zoom, zoom, f"restored-z{tag}")
+                if zoom == 1:
+                    page.reload(wait_until="domcontentloaded")
+                    page.wait_for_selector("fieldset.display-control [data-display='codex']")
+                    _wait_until(lambda: card_count(page) == 3, "restored after reload", 6.0)
+
+                # Persistence: hide codex, reload, still hidden; then restore for next zoom.
+                theme_box(page, "codex").uncheck()
+                _wait_until(lambda: card_count(page) == 2, "codex hidden before reload", 6.0)
+                page.reload(wait_until="domcontentloaded")
+                page.wait_for_selector("fieldset.display-control [data-display='codex']")
+                _wait_until(lambda: card_count(page) == 2, "codex hidden after reload", 6.0)
+                assert not theme_box(page, "codex").is_checked()
+                assert not consent_row_box(page, "codex").is_checked()
+                theme_box(page, "codex").check()
+                _wait_until(lambda: card_count(page) == 3, "codex restored", 6.0)
+            finally:
+                context.close()
+
+        for zoom, target_w, target_h in ((1, 1440, 900), (1.5, 1200, 900), (2, 800, 600)):
+            run_combo(zoom, target_w, target_h)
+
+        consent_after = dashboard.service.get_snapshot()["sources"]["codex"]["consent"]
+        assert consent_after is consent_before is False
+        flags_after = {
+            key: dashboard.service.settings.get(key)
+            for key in ("claude_cli_enabled", "codex_cli_enabled", "antigravity_auto_enabled")
+        }
+        assert flags_after == flags_before, (flags_before, flags_after)
+        saved = json.loads(settings_file.read_text(encoding="utf-8"))
+        assert saved["displayed_sources"] == {"claude": True, "codex": True, "antigravity": True}
+        assert not external, external[:5]
+        report["source_display_gate"] = {
+            "cards_three_to_two": True,
+            "history_option_disabled_when_codex_hidden": True,
+            "both_toggles_synced": True,
+            "empty_state_with_action": True,
+            "persisted_after_reload": True,
+            "consent_unchanged": consent_after is False,
+            "external_requests": len(external),
+            "overflow": overflow_log,
+            "screenshots": [
+                "dashboard-codex-hidden.png",
+                "dashboard-display-group.png",
+                "dashboard-all-hidden.png",
+            ],
+            "css_zoom_not_toolbar_zoom": True,
+        }
+        report["assertions"].append(
+            "source display: hide Codex cards 3->2 with history option disabled; toggles in "
+            "Configurações and consent rows synced; persists after reload; empty state action; "
+            "consent/flags unchanged; no external requests; no overflow at CSS zoom 1/1.5/2"
+        )
+    finally:
+        dashboard.close()
+
+
 def main(argv: list[str] | None = None) -> int:
     global SOURCE_MANIFEST_PATH, SOURCE_MANIFEST_SHA256
     if os.name == "nt" and hasattr(signal, "SIGBREAK"):
@@ -2883,6 +3065,10 @@ def main(argv: list[str] | None = None) -> int:
                 # Verify keyboard operation, live region, labels, table scope, and focus.
                 page.get_by_label("Tema").focus()
                 page.keyboard.press("Tab")
+                # Display toggles sit right after the theme selector in the tab order.
+                assert page.evaluate("document.activeElement.dataset.display") == "claude"
+                for _ in range(3):
+                    page.keyboard.press("Tab")
                 assert page.evaluate("document.activeElement.id") == "refresh"
                 focus_width = page.evaluate(
                     "parseFloat(getComputedStyle(document.activeElement).outlineWidth)"
@@ -3232,6 +3418,9 @@ def main(argv: list[str] | None = None) -> int:
                 _series_layout_gate(browser, dashboard.url, report)
                 mark_phase("series_layout_gate_complete")
                 _agy_card_gate(browser, dashboard.url, output_dir, report)
+                mark_phase("source_display_gate_started")
+                _source_display_gate(browser, output_dir, report)
+                mark_phase("source_display_gate_complete")
 
                 # UI shutdown is local API action only; no OS process is terminated by E2E.
                 page.get_by_role("button", name="Encerrar NeuralMeter").click()

@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 
 from neuralmeter.cli_history import HistoryCache
 from neuralmeter.config import get_data_dir
-from neuralmeter.ui.settings import load_settings
+from neuralmeter.ui.settings import DISPLAYED_SOURCE_IDS, load_settings, parse_displayed_sources
 
 _DATETIME_TYPE = datetime
 CLI_SOURCES = ("claude", "codex", "antigravity_cli")
@@ -1012,6 +1012,7 @@ class _SourceService:
         self.settings_lock = threading.RLock()
         self.snapshot_lock = threading.RLock()
         self.settings = load_settings(data_dir / "settings.json")
+        self.displayed_sources = parse_displayed_sources(self.settings.get("displayed_sources"))
         self.snapshot = _new_snapshot()
         self.generations = {source: 0 for source in SOURCES}
         self.snapshot_epochs = {source: 0 for source in SOURCES}
@@ -1292,6 +1293,24 @@ class _SourceService:
             "codex": codex_auth_metadata_identity,
             "antigravity": antigravity_endpoint_identity,
         }
+
+    def set_displayed_sources(self, updates: dict) -> dict:
+        """Persist display preferences only. Consent, workers, readers and caches are untouched."""
+        if not isinstance(updates, dict):
+            raise ValueError("invalid displayed sources")
+        with self.settings_lock:
+            if self.closed:
+                raise RuntimeError("service closed")
+            from neuralmeter.ui.settings import update_settings as persist
+
+            merged = {**self.displayed_sources, **updates}
+            settings = persist(
+                {"displayed_sources": parse_displayed_sources(merged)},
+                self.data_dir / "settings.json",
+            )
+            self.settings = settings
+            self.displayed_sources = parse_displayed_sources(settings.get("displayed_sources"))
+            return dict(self.displayed_sources)
 
     def update_settings(self, updates: dict) -> dict:
         if not isinstance(updates, dict):
@@ -1813,6 +1832,7 @@ class _SourceService:
                     if _sanitize_quota_metrics(current, wall_now):
                         self.snapshot_epochs[source] += 1
                 result = json.loads(json.dumps(self.snapshot, ensure_ascii=False))
+                result["displayed_sources"] = dict(self.displayed_sources)
             for source in SOURCES:
                 consent = self._consent_enabled(source)
                 result["sources"][source]["consent"] = consent
@@ -2007,6 +2027,23 @@ class _Handler(BaseHTTPRequestHandler):
             except (OSError, RuntimeError):
                 return self._send(500, "text/plain; charset=utf-8", b"operation failed")
             return self._json(200, {"ok": True})
+        if path == "/api/preferences":
+            displayed = payload.get("displayed_sources")
+            if (
+                set(payload) != {"displayed_sources"}
+                or not isinstance(displayed, dict)
+                or not displayed
+                or any(
+                    key not in DISPLAYED_SOURCE_IDS or type(value) is not bool
+                    for key, value in displayed.items()
+                )
+            ):
+                return self._send(400, "text/plain; charset=utf-8", b"invalid preferences")
+            try:
+                saved = self.server.service.set_displayed_sources(displayed)
+            except (OSError, RuntimeError, ValueError):
+                return self._send(500, "text/plain; charset=utf-8", b"operation failed")
+            return self._json(200, {"displayed_sources": saved})
         if path == "/api/refresh":
             source = payload.get("source")
             if source not in (*SOURCES, "all") or set(payload) != {"source"}:

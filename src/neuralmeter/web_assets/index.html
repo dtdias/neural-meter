@@ -28,9 +28,18 @@
         <header class="topbar">
           <div><p class="eyebrow">PAINEL DE USO</p><h1>Seu trabalho, em perspectiva.</h1>
             <p class="lede">Quotas oficiais e contagens locais — cada dado com origem explícita.</p></div>
-          <label class="theme-control" for="theme">Tema
-            <select id="theme"><option value="graphite">Grafite</option><option value="light">Claro</option><option value="aurora">Aurora</option></select>
-          </label>
+          <div class="topbar-controls">
+            <label class="theme-control" for="theme">Tema
+              <select id="theme"><option value="graphite">Grafite</option><option value="light">Claro</option><option value="aurora">Aurora</option></select>
+            </label>
+            <fieldset class="display-control">
+              <legend>Fontes exibidas</legend>
+              <label><input type="checkbox" data-display="claude"> Claude Code</label>
+              <label><input type="checkbox" data-display="codex"> Codex CLI</label>
+              <label><input type="checkbox" data-display="antigravity"> Antigravity</label>
+              <p class="subtle">Ocultar não desconecta, não para coleta e não apaga dados. Mostrar não autoriza coleta.</p>
+            </fieldset>
+          </div>
         </header>
         <section class="section-head">
           <div><p class="eyebrow">FONTES CLI</p><h2>Visão geral</h2></div>

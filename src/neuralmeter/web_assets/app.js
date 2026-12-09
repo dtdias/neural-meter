@@ -24,6 +24,11 @@ const CONSENT_SOURCES = {
   claude_history: { name: "Claude Code", action: "leitura de histórico local" },
   codex_history: { name: "Codex CLI", action: "leitura de histórico local" },
 };
+// Visual display preference per provider; hiding never changes consent or reads.
+const DISPLAY_PROVIDERS = ["claude", "codex", "antigravity"];
+const HISTORY_PROVIDER = { claude_history: "claude", codex_history: "codex", antigravity_cli: "antigravity" };
+const CONSENT_PROVIDER = { claude: "claude", codex: "codex", antigravity_auto: "antigravity" };
+let displayed = { claude: true, codex: true, antigravity: true };
 const root = document.documentElement;
 const cards = document.querySelector("#source-cards");
 const rows = document.querySelector("#model-rows");
@@ -85,7 +90,18 @@ function calculatedTotal(models, field) {
 
 function renderCards(data) {
   cards.replaceChildren();
+  if (!anyDisplayed()) {
+    const empty = node("article", "source-card");
+    empty.append(node("p", "metric-label", "Nenhuma fonte exibida. Ocultar não desconecta; nenhuma leitura muda."));
+    const choose = node("button", "button secondary", "Escolher fontes exibidas");
+    choose.type = "button";
+    choose.addEventListener("click", () => document.querySelector("[data-display]")?.focus());
+    empty.append(choose);
+    cards.append(empty);
+    return;
+  }
   for (const [id, name] of Object.entries(CARD_SOURCES)) {
+    if (!isDisplayed(id)) continue;
     const source = data.sources[id] || {};
     const card = node("article", "source-card");
     card.setAttribute("data-source", id);
@@ -379,6 +395,18 @@ function renderConsent(data) {
       });
       label.append(checkbox, node("span", "", `Permitir ${capability.action} · ${capability.name}`));
       row.append(label);
+      const provider = CONSENT_PROVIDER[id];
+      if (provider) {
+        // Display is a separate, visual toggle: it never grants or revokes the consent above.
+        const display = node("label", "consent-display");
+        const displayBox = node("input");
+        displayBox.type = "checkbox";
+        displayBox.dataset.display = provider;
+        displayBox.setAttribute("aria-label", `Exibir no painel: ${capability.name}`);
+        displayBox.addEventListener("change", () => setDisplayed(provider, displayBox.checked, displayBox));
+        display.append(displayBox, node("span", "", "Exibir no painel · ocultar não desconecta"));
+        row.append(display);
+      }
       controls.append(row);
     }
     const snapshotId = id === "antigravity_auto" ? "antigravity" : id;
@@ -388,6 +416,59 @@ function renderConsent(data) {
 
 function notify(message) {
   notice.textContent = message;
+}
+
+function isDisplayed(provider) {
+  return displayed[provider] !== false;
+}
+
+function anyDisplayed() {
+  return DISPLAY_PROVIDERS.some(isDisplayed);
+}
+
+function applyDisplayed(data) {
+  const shown = data?.displayed_sources || {};
+  displayed = {
+    claude: shown.claude !== false,
+    codex: shown.codex !== false,
+    antigravity: shown.antigravity !== false,
+  };
+  for (const box of document.querySelectorAll("[data-display]")) {
+    box.checked = isDisplayed(box.dataset.display);
+  }
+  for (const option of historySource.options) {
+    option.disabled = !isDisplayed(HISTORY_PROVIDER[option.value]);
+  }
+  if (historySource.selectedOptions[0]?.disabled) {
+    const first = [...historySource.options].find((option) => !option.disabled);
+    if (first) historySource.value = first.value;
+  }
+  const shownAny = anyDisplayed();
+  document.querySelector("#charts").hidden = !shownAny;
+  document.querySelector("#models").hidden = !shownAny;
+}
+
+async function setDisplayed(provider, shown, box) {
+  box.disabled = true;
+  try {
+    const saved = await mutate("/api/preferences", { displayed_sources: { [provider]: shown } });
+    // Apply the saved server value, not the pre-POST snapshot (which would revert this change).
+    const current = saved?.displayed_sources ?? { ...displayed, [provider]: shown };
+    displayed = { ...current };
+    if (snapshot) {
+      snapshot.displayed_sources = { ...current };
+      applyDisplayed(snapshot);
+      renderCards(snapshot);
+      renderModels(snapshot);
+      renderCharts(snapshot);
+    }
+    await load();
+  } catch {
+    box.checked = isDisplayed(provider);
+    notify("Não foi possível salvar a preferência de exibição.");
+  } finally {
+    box.disabled = false;
+  }
 }
 
 async function mutate(path, payload = {}) {
@@ -435,6 +516,7 @@ async function readSnapshotOnce() {
   // Phase 2 (render): a rendering failure is a real defect and must be visible.
   snapshot = data;
   try {
+    applyDisplayed(snapshot);
     renderCards(snapshot);
     renderModels(snapshot);
     renderCharts(snapshot);
@@ -487,6 +569,9 @@ historySource.addEventListener("change", () => {
   localStorage.setItem("nm-history-source", historySource.value);
   if (snapshot) renderModels(snapshot), renderCharts(snapshot);
 });
+for (const box of document.querySelectorAll("[data-display]")) {
+  box.addEventListener("change", () => setDisplayed(box.dataset.display, box.checked, box));
+}
 refresh.addEventListener("click", async () => {
   refresh.disabled = true;
   try {

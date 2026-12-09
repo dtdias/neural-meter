@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from PySide6.QtCore import QEvent, QObject, Qt, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices, QGuiApplication
 from PySide6.QtWidgets import (
+    QCheckBox,
     QDialog,
     QGridLayout,
     QGroupBox,
@@ -36,6 +37,8 @@ GUIDE_URLS = frozenset(
     }
 )
 ANTIGRAVITY_GUIDE_URLS = frozenset(url for url in GUIDE_URLS if "antigravity.google" in url)
+# Cards that carry a visual "Exibir no painel" toggle (display only, never consent).
+DISPLAY_PROVIDERS = {"claude": "claude", "codex": "codex", "antigravity_auto": "antigravity"}
 
 
 class _GuideCloseButton(QPushButton):
@@ -201,8 +204,13 @@ class ConnectionsDialog(QDialog):
         on_refresh=None,
         on_discovered=None,
         on_open_dashboard=None,
+        displayed: dict[str, bool] | None = None,
+        on_display_toggle=None,
     ):
         super().__init__(parent)
+        self._display_boxes: dict[str, QCheckBox] = {}
+        self._on_display_toggle = on_display_toggle
+        self._displayed = {"claude": True, "codex": True, "antigravity": True, **(displayed or {})}
         self.setWindowTitle("Gerenciar conexões")
         self.setMinimumSize(360, 280)
         self.resize(540, 530)
@@ -222,6 +230,14 @@ class ConnectionsDialog(QDialog):
             "QWidget#connectionCards, QWidget#guideBody { background:#11151b; }"
             "QWidget#connectionCard { background:#1a2029; border:1px solid #343b46; "
             "border-radius:6px; }"
+            # Display toggles: text matches card labels (~14:1 on #1a2029); unchecked box keeps a
+            # visible 2px border (non-text contrast); focus ring is white, distinct from checked.
+            "QCheckBox { color:#edf2f7; background:transparent; spacing:8px; }"
+            "QCheckBox:disabled { color:#bdc7d3; }"
+            "QCheckBox::indicator { width:16px; height:16px; border:2px solid #91a4bb; "
+            "border-radius:4px; background:#0b0f14; }"
+            "QCheckBox::indicator:checked { background:#7fb2ff; border-color:#7fb2ff; }"
+            "QCheckBox::indicator:focus { border:2px solid #ffffff; }"
         )
         self._enabled = {source: False for source in ("claude_history", "codex_history")}
         self._enabled.update(enabled)
@@ -323,6 +339,19 @@ class ConnectionsDialog(QDialog):
                 label.setWordWrap(True)
                 status_labels[state_key] = label
                 card_layout.addWidget(label)
+            provider = DISPLAY_PROVIDERS.get(key)
+            if provider is not None:
+                display_box = QCheckBox("Exibir no painel · ocultar não desconecta")
+                display_box.setAccessibleName(f"Exibir {provider} no painel")
+                display_box.setAccessibleDescription(
+                    "Preferência visual: não concede nem revoga consentimento de leitura"
+                )
+                display_box.setChecked(self._displayed[provider])
+                display_box.toggled.connect(
+                    lambda checked, name=provider: self._toggle_display(name, checked)
+                )
+                self._display_boxes[provider] = display_box
+                card_layout.addWidget(display_box)
             action = QPushButton()
             action.setMinimumHeight(30)
             action.clicked.connect(lambda _checked=False, source=key: self._toggle(source))
@@ -639,6 +668,21 @@ class ConnectionsDialog(QDialog):
             "request_failed": "leitura indisponível",
             "cancelled": "leitura cancelada",
         }.get(status, "estado desconhecido")
+
+    def _toggle_display(self, provider: str, checked: bool) -> None:
+        self._displayed[provider] = bool(checked)
+        if self._on_display_toggle is not None:
+            self._on_display_toggle(provider, bool(checked))
+
+    def set_displayed(self, provider: str, value: bool) -> None:
+        """Mirror the shared display preference without emitting a change back."""
+        self._displayed[provider] = bool(value)
+        box = self._display_boxes.get(provider)
+        if box is None or box.isChecked() == bool(value):
+            return
+        box.blockSignals(True)
+        box.setChecked(bool(value))
+        box.blockSignals(False)
 
     def _toggle(self, source: str) -> None:
         enabled = not self._enabled.get(source, False)

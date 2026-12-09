@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QDialog,
     QDialogButtonBox,
+    QGroupBox,
     QHBoxLayout,
     QLabel,
     QScrollArea,
@@ -17,7 +18,14 @@ from neuralmeter.ui.settings import (
     MAX_QUOTA_OVERRIDES,
     QUOTA_DYNAMIC_KEY_PATTERN,
     QUOTA_VISIBILITY_DEFAULTS,
+    parse_displayed_sources,
     parse_quota_visibility,
+)
+
+DISPLAY_SOURCE_LABELS = (
+    ("claude", "Claude Code"),
+    ("codex", "Codex CLI"),
+    ("antigravity", "Antigravity"),
 )
 
 QUOTA_LABELS = {
@@ -30,11 +38,34 @@ QUOTA_LABELS = {
 
 
 class QuotaVisibilityDialog(QDialog):
-    def __init__(self, selection: dict | None = None, available: dict | None = None, parent=None):
+    def __init__(
+        self,
+        selection: dict | None = None,
+        available: dict | None = None,
+        parent=None,
+        displayed: dict | None = None,
+    ):
         super().__init__(parent)
-        self.setWindowTitle("Quotas exibidas")
+        self.setWindowTitle("Fontes e quotas exibidas")
         values = parse_quota_visibility(selection)
         layout = QVBoxLayout(self)
+        # Source display is a visual preference; it never grants, revokes or pauses consent.
+        display_group = QGroupBox("Fontes exibidas")
+        display_layout = QVBoxLayout(display_group)
+        display_note = QLabel(
+            "Ocultar não desconecta, não para coleta e não apaga dados. "
+            "Mostrar não autoriza coleta."
+        )
+        display_note.setWordWrap(True)
+        display_layout.addWidget(display_note)
+        shown = parse_displayed_sources(displayed)
+        self.display_checkboxes: dict[str, QCheckBox] = {}
+        for key, label in DISPLAY_SOURCE_LABELS:
+            box = QCheckBox(label)
+            box.setChecked(shown[key])
+            display_layout.addWidget(box)
+            self.display_checkboxes[key] = box
+        layout.addWidget(display_group)
         layout.addWidget(QLabel("Seleção controla somente exibição; não autoriza coleta CLI."))
         self.checkboxes: dict[str, QCheckBox] = {}
         available = available if isinstance(available, dict) else {}
@@ -116,3 +147,6 @@ class QuotaVisibilityDialog(QDialog):
 
     def selection(self) -> dict[str, bool]:
         return {key: box.isChecked() for key, box in self.checkboxes.items()}
+
+    def displayed_selection(self) -> dict[str, bool]:
+        return {key: box.isChecked() for key, box in self.display_checkboxes.items()}
