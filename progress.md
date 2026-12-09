@@ -1,5 +1,43 @@
 # Progresso - NeuralMeter v1.0
 
+## Decisões
+- 2026-12-09 (planner): quota AGY CLI obtida por ação explícita tem TTL próprio de 30 min (`AGY_CLI_QUOTA_TTL_SECONDS`, `web.py`). Idade sempre visível ("Atualizado há X min"); ao expirar, campos públicos limpos e rótulo "Quota do agy não está mais disponível" + botão "Atualizar quota do agy". Reset passado remove a janela (`_drop_passed_agy_resets`). Outras fontes mantêm `SOURCE_SNAPSHOT_TTL_SECONDS` (120 s). Sem polling nem startup de agy.
+- 2026-12-09: rótulo de idade do card AGY usa só a classe `agy-age` (não reutiliza `.quota-reset`); asserção do E2E da linha de reset usa `.quota-row .quota-reset`, sem afrouxar.
+
+## Branch fix/agy-quota-persist — 2026-12-09 (sem commit)
+- TTL 30 min + reset passado + revogação/identidade: `tests/test_agy_quota_persist.py` (7 testes, incluindo TTL próprio e reset passado).
+- `ConnectionAbortedError` 10053 no `_send`: cliente que fecha o socket antes do corpo é tratado em silêncio (`close_connection`), sem traceback. Testes: `tests/test_dashboard_client_abort.py` (3).
+- Defeito achado no próprio botão: `card.append(age, renew)` referenciava variável removida, quebrando o render do card expirado (ReferenceError, UI presa em `aria-busy=true`). Corrigido para `card.append(renew)`.
+- E2E: novo gate `_agy_card_gate` (snapshot sintético interceptado, POST `/api/refresh` interceptado, ativação por teclado): (a) quota válida mostra "Atualizado há 3 min" sem botão; (b) expirada mostra rótulo, "Atualizado há 35 min · Atualize para renovar", botão visível e focável, Enter gera POST `source: antigravity` com cabeçalho CSRF. Capturas: `agy-card-valid.png`, `agy-card-expired.png` no diretório do E2E.
+- Gates finais no código final: pytest `862 passed, 2 deselected in 79.09s`; ruff check `All checks passed!`; ruff format --check `115 files already formatted`; diff-check exit 0; E2E `Browser E2E: PASS | assertions=26 | screenshots=26 | external=0 | expected_abort=0 | navigation_abort_candidates=1 | page_errors=0 | console_warn_error=0`; perf_web_check `fails: []`; perf_check `fails: []`.
+- Ressalva: `navigation_abort_candidates=1` (flake pré-existente de `/api/snapshot`, correlacionado). O `ConnectionAbortedError` não reapareceu no log do E2E final.
+- Não verificado: HUD ao vivo com a nova cor/botão; capturas do card não foram revisadas visualmente nesta rodada.
+
+## Correções pós-supervisão (2026-12-09, mesma branch)
+- Rodapé do card Antigravity: com quota CLI observada e `refresh_available: true`, mostra "Fonte local detectada" (antes: "Instalação desconhecida" após expirar). HUD não usa esse texto (N/A).
+- `.status`: só dados disponíveis em verde; estados não-ok usam `status stale` (muted); `white-space: normal` e `text-align: right` (sem corte de rótulo).
+- Rótulo do servidor e do HUD encurtado para "Quota expirada" (a linha "Atualizado há X min · Atualize para renovar" explica o resto).
+- E2E: `.status` sem corte horizontal em todos os cards; expirado com classe `stale` e cor diferente do estado válido; rodapé correto. Capturas `agy-card-valid.png` e `agy-card-expired.png` revisadas visualmente.
+- Gates: E2E `PASS | assertions=26 | screenshots=26 | external=0 | expected_abort=0 | navigation_abort_candidates=1 | page_errors=0 | console_warn_error=0`; perf_web `fails: []`; testes focados 200 passed; pytest completo e ruff/diff-check antes de commit (ver relatório).
+
+## Quota AGY persistente após ação explícita (2026-12-08, branch `fix/agy-quota-persist`, sem commit)
+- Evidência real (1 execução de `agy usage --json` via serviço do app, dados isolados, saída só em memória): T0 após refresh explícito `available` (`quota_source=agy_cli`, janela `weekly`, 0% usado, reset válido); T+20 s igual; T+140 s (após TTL de 120 s) `unknown`, sem buckets, `quota_source=None`. Causa: TTL limpa e o ciclo IDE repõe o card como "Desconhecido".
+- Reprodução sintética (readers fake, sem agy): mesmo resultado; IDE chamado 9× após o TTL, CLI só 1×.
+- Mudanças: flag `agy_cli_quota_expired` marcada quando o ciclo IDE (ou o TTL) encontra a quota CLI expirada/falha; rótulo "Quota do agy não está mais disponível"; `cli_quota_last_observed_at` e `refresh_available` no DTO; revogação e troca de identidade esquecem a memória; Dashboard mostra "Atualizado há X min · Atualize para renovar" e botão "Atualizar quota do agy" (chama `/api/refresh` com `source=antigravity`, nunca polling); HUD mesmo rótulo e botão ligado a `refresh_sources(("antigravity",))`.
+- Decisão para revisão: TTL da quota CLI continua 120 s (regra AGENTS). Para uso manual, 120 s é curto; sugestão: TTL próprio de 30 min, decisão do usuário.
+- Testes: `tests/test_agy_quota_persist.py` (6). Gates: pytest `857 passed, 2 deselected`; ruff check/format ok; diff-check exit 0; E2E PASS (`assertions=25`, manifesto `f14be05e…`); perf_web `fails: []`.
+- Não verificado: botão e rótulo renderizados no navegador (E2E não cobre o card AGY com quota expirada) e no HUD ao vivo; `_run_app` legado (sem serviço compartilhado) não recebe o botão.
+
+## Diagnóstico AGY (Fase 0, 2026-12-08, sem código alterado, sem commit)
+- Binário real: `%LOCALAPPDATA%\agy\bin\agy.exe` (único encontrado; sem `agy.cmd`/`agy.ps1` no PATH). Descoberta do projeto resolve esse caminho sem executar shim.
+- `agy --version`: `1.5.26` (exit 0), acima de `_MIN_USAGE_VERSION` (1.5.22).
+- `agy usage --help`: confirma `--json` (atalho de `--output-format json`).
+- `agy usage --json` (1 execução, env do app, saída só em memória): exit 0, 808 bytes, JSON válido. Esqueleto: `status` (string), `response`, `usage{...}`, `command{name, data{groups[{name, buckets[{id, name, window, remaining_fraction, reset_time}]}]}}` → bate com o envelope de `parse_agy_usage`.
+- Pipeline offline (`read_antigravity_cli_quota` com processo substituído por payload sintético da mesma forma): `status=available`, bucket com `window=5h`, `reset_state=valid`.
+- Consentimentos no settings real: `antigravity_auto_enabled`, `antigravity_cli_usage_enabled`, `antigravity_enabled` = True.
+- Não reproduzido: fluxo ao vivo no app (refresh explícito com processo real). Não executado para não repetir `agy` além do autorizado.
+- Hipóteses restantes: (a) quota do agy só entra no refresh explícito ("Atualizar autorizadas"); cards de atualização automática usam o adapter IDE; (b) `_agy_cli_quota_failure_blocked` preso após falha anterior; (c) `--version` na descoberta sob env restrito do app (não reexecutado). Próximo passo depende do status exibido no app após refresh explícito.
+
 ## Etapa RELEASE-0.4.1 — correções pós-0.4.0 — 2026-12-08 (Fase 1, sem commit, branch `fix/release-0.4.1` de `dev` `6467689`)
 - Entrega A: PR #46 (`docs: botão de download direto para o instalador`) mergeado em `dev` (merge `6467689`).
 - `startup_log.sanitize`: guarda início (500) e fim (1500) com marcador de corte; a linha da exceção sobrevive a traceback longo. Testes `test_deep_traceback_keeps_head_and_exception_line`.
@@ -14,6 +52,7 @@
 - Metadados do E2E: esta entrada foi escrita após a execução do E2E (só documentação).
 - Veredito do supervisor: **APROVADO COM RESSALVAS** para `fix/release-0.4.1`. Usuário autorizou publicar (PR dev→main, tag `v0.4.1`, Release).
 - Ajuste de texto nas notas: "No rastro de erro do Python, a pasta do perfil e o nome da conta do Windows são substituídos antes de gravar." Teste de metadados 17/17; diff-check exit 0.
+- PUBLICAÇÃO v0.4.1 (2026-12-08): commit `2068154` em `fix/release-0.4.1`; PR #47 → `dev` (merge `94f1c70`; check `windows` success, run `48117921952`); PR #48 `dev` → `main` (merge `3f3b8bd`, título `chore(release): NeuralMeter v0.4.1 (dev → main)`); tag anotada `v0.4.1` em `3f3b8bd`; Release https://github.com/dtdias/neural-meter/releases/tag/v0.4.1 (`--latest`, não prerelease, alvo `main`). Tree gate: `git diff --stat 2068154 3f3b8bd -- src scripts packaging pyproject.toml uv.lock` vazio. Assets: `NeuralMeter-Setup-0.4.1.exe` (`c09a599b…f9e3`), `NeuralMeter.exe` (`02b4d2a2…cc35`), `SHA256SUMS.txt`; hashes conferidos após download (`MATCH`). Botão do README: `releases/download/v0.4.1/NeuralMeter-Setup-0.4.1.exe` → 302 para o storage; download seguido responde 206 com o arquivo. Check do run `pull_request` (PR #47) ficou `in_progress` após o merge e a branch remota ser apagada; o check de push em `dev` concluiu com sucesso.
 - Ressalvas para 0.4.2 (não bloqueiam 0.4.1):
   - Barras e fatias com `tabindex` dentro de SVG `aria-hidden`: foco em elemento oculto. Corrigir com `aria-hidden-focus` ou removendo o foco dos elementos decorativos.
   - Legenda do donut repete a tabela de dados (duplicação para leitor de tela).

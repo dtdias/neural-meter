@@ -51,6 +51,17 @@ CARD_MIN_WIDTH = 200
 LEAVE_DELAY_MS = 600
 
 
+def _parse_observed(value) -> datetime | None:
+    """ISO timestamp from the public snapshot (Z or offset); None when absent or invalid."""
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed.astimezone(UTC) if parsed.tzinfo else None
+
+
 def _valid_quota_value(percent, reset_at, reset_state, observed_at, now) -> bool:
     if (
         isinstance(percent, bool)
@@ -284,6 +295,7 @@ class HudWindow(QWidget):
         self._clock = clock or (lambda: datetime.now(UTC))
         self._drag_offset: QPoint | None = None
         self._manage_callback: Callable[[], None] | None = None
+        self._agy_refresh_callback: Callable[[], None] | None = None
         self._dashboard_callback: Callable[[], None] | None = None
         self._source_has_data = {
             "claude": False,
@@ -411,6 +423,13 @@ class HudWindow(QWidget):
             status.setStyleSheet(f"color:{TOKENS['muted']};font-size:8pt;border:0;")
             status.setObjectName(f"{key}Status")
             card_layout.addWidget(status)
+            if key == "antigravity":
+                # Explicit agy quota is never polled: the action renews it on demand.
+                self.antigravity_refresh_button = QPushButton("Atualizar quota do agy")
+                self.antigravity_refresh_button.setObjectName("antigravityRefresh")
+                self.antigravity_refresh_button.setVisible(False)
+                self.antigravity_refresh_button.clicked.connect(self._on_antigravity_refresh)
+                card_layout.addWidget(self.antigravity_refresh_button)
             if key in {"claude", "codex"}:
                 spark = Sparkline()
                 spark.setVisible(False)
@@ -636,6 +655,13 @@ class HudWindow(QWidget):
 
     def set_connections_callback(self, callback: Callable[[], None]) -> None:
         self._manage_callback = callback
+
+    def set_agy_refresh_callback(self, callback: Callable[[], None] | None) -> None:
+        self._agy_refresh_callback = callback
+
+    def _on_antigravity_refresh(self) -> None:
+        if self._agy_refresh_callback is not None:
+            self._agy_refresh_callback()
 
     def set_dashboard_callback(self, callback: Callable[[], None] | None) -> None:
         self._dashboard_callback = callback
@@ -1098,8 +1124,24 @@ class HudWindow(QWidget):
             tooltip.append("Quota desconhecida; nenhuma janela válida recebida")
         elif len(quota_rows) > 4:
             tooltip.append(f"{len(quota_rows) - 4} janelas adicionais na lista expandida")
-        self.antigravity_status.setText(labels.get(status, "Estado desconhecido"))
+        label = labels.get(status, "Estado desconhecido")
+        renewable = data.get("refresh_available") is True
+        last_observed = _parse_observed(data.get("cli_quota_last_observed_at"))
+        if last_observed is not None:
+            # Explicit agy quota age is always visible; renewal hint only when it is gone.
+            minutes = max(0, int((datetime.now(UTC) - last_observed).total_seconds() // 60))
+            label = f"Atualizado há {minutes} min"
+            if renewable:
+                label += " · Atualize para renovar"
+        elif renewable and status == "unknown" and data.get("cli_quota_last_observed_at"):
+            label = "Quota expirada"
+        self.antigravity_status.setText(label)
         self.antigravity_status.setToolTip("\n".join(tooltip))
+        button = getattr(self, "antigravity_refresh_button", None)
+        if button is not None:
+            button.setVisible(
+                bool(data.get("consent")) and data.get("refresh_available") is not False
+            )
         self._apply_mode()
         self._schedule_status_layout()
 

@@ -72,6 +72,9 @@ _ALLOWED_STATUSES = frozenset(_STATUS_LABELS) | {
     "not_connected",
 }
 SOURCE_SNAPSHOT_TTL_SECONDS = 120.0
+# Planner decision: explicit agy quota lives 30 min, then public fields are cleared.
+AGY_CLI_QUOTA_TTL_SECONDS = 30 * 60.0
+AGY_CLI_QUOTA_GONE_LABEL = "Quota expirada"
 SOURCE_POLL_INTERVAL_SECONDS = 60.0
 RATE_LIMIT_MAX_SECONDS = 3600.0
 _SOURCE_DATA_FIELDS = frozenset(
@@ -1019,6 +1022,9 @@ class _SourceService:
         self.account_identities: dict[str, str | None] = {source: None for source in SOURCES}
         self.antigravity_quota_source: str | None = None
         self._agy_cli_quota_failure_blocked = False
+        # Last explicit agy quota, in memory only; cleared on TTL, revoke or identity change.
+        self.agy_cli_quota_expired = False
+        self.agy_cli_last_observed_at: str | None = None
         self.identity_readers = self._identity_readers()
         antigravity_identity = self.identity_readers.get("antigravity")
         if antigravity_identity is not None:
@@ -1201,7 +1207,7 @@ class _SourceService:
                         self.antigravity_quota_source == "agy_cli"
                         and self.snapshot_observed_mono["antigravity"] is not None
                         and self.monotonic() - self.snapshot_observed_mono["antigravity"]
-                        <= SOURCE_SNAPSHOT_TTL_SECONDS
+                        <= AGY_CLI_QUOTA_TTL_SECONDS
                     )
                     quota_failure_blocked = self._agy_cli_quota_failure_blocked
             try:
@@ -1338,8 +1344,52 @@ class _SourceService:
         with self.snapshot_lock:
             return self.snapshot_epochs[source]
 
+    def _source_ttl(self, source: str) -> float:
+        """Explicit agy quota has its own TTL; every other source keeps the default."""
+        if source == "antigravity" and self.antigravity_quota_source == "agy_cli":
+            return AGY_CLI_QUOTA_TTL_SECONDS
+        return SOURCE_SNAPSHOT_TTL_SECONDS
+
+    def _drop_passed_agy_resets(self, now: datetime) -> bool:
+        """Remove agy windows whose reset_time already passed. True when nothing usable remains."""
+        current = self.snapshot["sources"]["antigravity"]
+        changed = False
+        for collection in ("quotas", "buckets"):
+            items = current.get(collection)
+            if not isinstance(items, list):
+                continue
+            kept = [
+                item
+                for item in items
+                if not (
+                    isinstance(item, dict)
+                    and (
+                        item.get("reset_state") == "expired"
+                        or _valid_quota_reset(item.get("reset_at"), now)[1]
+                    )
+                )
+            ]
+            if len(kept) != len(items):
+                current[collection] = kept
+                changed = True
+        if not changed:
+            return False
+        if not current.get("quotas") and not current.get("buckets"):
+            self._clear_expired_source("antigravity")
+            return True
+        self.snapshot_epochs["antigravity"] += 1
+        return False
+
+    def _forget_agy_cli_quota(self) -> None:
+        """Revocation or identity change: drop the explicit agy quota memory entirely."""
+        self.agy_cli_quota_expired = False
+        self.agy_cli_last_observed_at = None
+
     def _clear_expired_source(self, source: str) -> None:
         current = self.snapshot["sources"][source]
+        if source == "antigravity" and self.antigravity_quota_source == "agy_cli":
+            # TTL ended an explicit agy quota: keep the card honest ("expired, refresh"), not blank.
+            self.agy_cli_quota_expired = True
         _clear_source_payload(current)
         current.update(
             {
@@ -1352,6 +1402,10 @@ class _SourceService:
         self.snapshot_epochs[source] += 1
         if source == "antigravity":
             self.antigravity_quota_source = None
+            if self.agy_cli_quota_expired:
+                current["status_label"] = AGY_CLI_QUOTA_GONE_LABEL
+            current["cli_quota_last_observed_at"] = self.agy_cli_last_observed_at
+            current["refresh_available"] = True
 
     def _observe_identity(self, source: str, identity: str | None, generation: int) -> int | None:
         worker = self.workers[source]
@@ -1375,6 +1429,8 @@ class _SourceService:
                     source == "antigravity" and self.antigravity_quota_source == "agy_cli"
                 )
                 if not preserve_cli_quota:
+                    if source == "antigravity":
+                        self._forget_agy_cli_quota()
                     _clear_source_payload(current)
                     current.update(
                         {
@@ -1459,6 +1515,8 @@ class _SourceService:
                         )
                         if not preserve_cli_quota:
                             current = self.snapshot["sources"][source]
+                            if source == "antigravity":
+                                self._forget_agy_cli_quota()
                             _clear_source_payload(current)
                             current.update(
                                 {
@@ -1495,6 +1553,10 @@ class _SourceService:
                     except (AttributeError, ValueError):
                         data_status = False
                 if not data_status:
+                    if source == "antigravity" and self.antigravity_quota_source == "agy_cli":
+                        # The automatic (IDE) cycle runs only once the explicit agy quota is stale
+                        # or failed: remember that, so the card says so instead of going blank.
+                        self.agy_cli_quota_expired = True
                     _clear_source_payload(self.snapshot["sources"][source])
                     dto = {
                         **dto,
@@ -1513,6 +1575,20 @@ class _SourceService:
                     if source == "antigravity":
                         self.antigravity_quota_source = read.quota_source or "ide"
                 self.snapshot["sources"][source].update(dto)
+                if source == "antigravity":
+                    current = self.snapshot["sources"][source]
+                    cli_available = (
+                        read.quota_source == "agy_cli" and current.get("status") == "available"
+                    )
+                    if cli_available:
+                        # Explicit agy success: remember it until TTL/revoke/identity change.
+                        self.agy_cli_quota_expired = False
+                        self.agy_cli_last_observed_at = current.get("observed_at")
+                    elif self.agy_cli_quota_expired and current.get("status") != "available":
+                        # IDE/automatic cycles must not erase the explicit agy state silently.
+                        current["status_label"] = AGY_CLI_QUOTA_GONE_LABEL
+                    current["cli_quota_last_observed_at"] = self.agy_cli_last_observed_at
+                    current["refresh_available"] = not cli_available
             if isinstance(history_dto, dict):
                 history_source = "antigravity_cli"
                 history_source_dto = dict(history_dto)
@@ -1597,6 +1673,7 @@ class _SourceService:
                             self.snapshot_observed_mono[target] = None
                             if target == "antigravity":
                                 self.antigravity_quota_source = None
+                                self._forget_agy_cli_quota()
                         else:
                             _clear_source_payload(current)
                             current.update(
@@ -1725,8 +1802,11 @@ class _SourceService:
                 now = self.monotonic()
                 wall_now = datetime.now(UTC)
                 for source in SOURCES:
+                    if source == "antigravity" and self.antigravity_quota_source == "agy_cli":
+                        if self._drop_passed_agy_resets(wall_now):
+                            continue
                     observed = self.snapshot_observed_mono[source]
-                    if observed is not None and now - observed > SOURCE_SNAPSHOT_TTL_SECONDS:
+                    if observed is not None and now - observed > self._source_ttl(source):
                         self._clear_expired_source(source)
                         continue
                     current = self.snapshot["sources"][source]
@@ -1797,23 +1877,29 @@ class _Handler(BaseHTTPRequestHandler):
         return
 
     def _send(self, status: int, content_type: str, body: bytes, cookie: bool = False) -> None:
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header(
-            "Content-Security-Policy",
-            "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'",
-        )
-        if cookie:
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Cache-Control", "no-store")
             self.send_header(
-                "Set-Cookie",
-                f"nm_session={self.server.csrf}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200",
+                "Content-Security-Policy",
+                "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'",
             )
-        self.end_headers()
-        self.wfile.write(body)
+            if cookie:
+                cookie_value = (
+                    f"nm_session={self.server.csrf}; HttpOnly; SameSite=Strict; "
+                    "Path=/; Max-Age=43200"
+                )
+                self.send_header("Set-Cookie", cookie_value)
+            self.end_headers()
+            self.wfile.write(body)
+        except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+            # The client closed the socket before the response was delivered (navigation or a
+            # cancelled fetch). That is the client's choice, not a server fault: stay silent.
+            self.close_connection = True
 
     def _trusted(self, *, mutation: bool = False) -> bool:
         expected_host = f"127.0.0.1:{self.server.server_port}"

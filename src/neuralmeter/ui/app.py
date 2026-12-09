@@ -722,6 +722,7 @@ def _run_shared_app(argv: list[str] | None, service, dashboard) -> int:
         on_open_dashboard=open_dashboard if dashboard is not None else None,
     )
     hud.set_connections_callback(connections_dialog.show)
+    hud.set_agy_refresh_callback(lambda: refresh_sources(("antigravity",)))
     hud.set_dashboard_callback(open_dashboard if dashboard is not None else None)
 
     def sync_consent_widgets(source: str, enabled: bool) -> None:
