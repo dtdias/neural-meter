@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -39,6 +40,7 @@ from neuralmeter.ui.settings import (
     SettingsFileError,
     clamp_opacity,
     normalize_hud_position,
+    parse_displayed_sources,
     parse_quota_visibility,
 )
 from neuralmeter.ui.snap import anchor_resize, clamp_to_screens, pick_screen, snap_to_edges
@@ -303,6 +305,10 @@ class HudWindow(QWidget):
             "antigravity": False,
         }
         self._selection_active = False
+        # Visual preference only: which provider cards are shown (never consent).
+        self._displayed_sources = parse_displayed_sources(None)
+        self._narrow_header_active = False
+        self._compact_groups: dict[str, QWidget] = {}
         self._status_layout_pending = False
         self._quota_visibility = {
             "claude_cli_5h": True,
@@ -354,11 +360,19 @@ class HudWindow(QWidget):
         self.manage_button = QPushButton("Gerenciar conexões")
         self.manage_button.setAccessibleName("Gerenciar conexões")
         self.manage_button.clicked.connect(self.open_connections)
-        header = QHBoxLayout()
-        header.addWidget(self.title_label)
-        header.addWidget(self.status_label, 1)
-        header.addWidget(self.dashboard_button)
-        header.addWidget(self.manage_button)
+        # Header actions never shrink below their text (no clipping under font scaling).
+        for action_button in (self.dashboard_button, self.manage_button):
+            action_button.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+        # Grid header: one row when wide; actions move to a second row on narrow headers so
+        # font scaling never squeezes or clips them (see _place_header_actions).
+        header = QGridLayout()
+        header.addWidget(self.title_label, 0, 0)
+        header.addWidget(self.status_label, 0, 1)
+        header.addWidget(self.dashboard_button, 0, 2)
+        header.addWidget(self.manage_button, 0, 3)
+        header.setColumnStretch(1, 1)
+        self._header_grid = header
+        self._header_actions_wrapped = False
 
         self.cli_status = self._status_label("Claude Code: desconectado")
         self.codex_status = self._status_label("Codex CLI: desconectado")
@@ -466,6 +480,14 @@ class HudWindow(QWidget):
         self.empty_quota_action.clicked.connect(self.request_quota_visibility.emit)
         expanded.addWidget(self.empty_quota_label)
         expanded.addWidget(self.empty_quota_action)
+        self.empty_source_label = QLabel("Nenhuma fonte exibida")
+        self.empty_source_label.setStyleSheet("color:#d0d0d0;font-size:9pt;")
+        self.empty_source_action = QPushButton("Escolher fontes exibidas")
+        self.empty_source_action.clicked.connect(self.request_quota_visibility.emit)
+        self.empty_source_label.hide()
+        self.empty_source_action.hide()
+        expanded.addWidget(self.empty_source_label)
+        expanded.addWidget(self.empty_source_action)
         expanded.addStretch(1)
 
         self.compact_page = QWidget()
@@ -478,10 +500,16 @@ class HudWindow(QWidget):
         self.dashboard_compact_button.setEnabled(False)
         self.dashboard_compact_button.setToolTip("Dashboard indisponível")
         self.dashboard_compact_button.clicked.connect(self.open_dashboard)
+        self.dashboard_compact_button.setSizePolicy(
+            QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed
+        )
         compact_header.addWidget(self.dashboard_compact_button)
         self.manage_compact_button = QPushButton("Conexões")
         self.manage_compact_button.setAccessibleName("Gerenciar conexões")
         self.manage_compact_button.clicked.connect(self.open_connections)
+        self.manage_compact_button.setSizePolicy(
+            QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed
+        )
         compact_header.addWidget(self.manage_compact_button)
         compact_layout.addLayout(compact_header)
         self.compact_scroll = QScrollArea()
@@ -516,6 +544,7 @@ class HudWindow(QWidget):
                 group_layout.addWidget(row)
                 meter_rows.append(row)
             compact_content_layout.addWidget(group)
+            self._compact_groups[key] = group
             self._compact_layouts[key] = group_layout
             self.compact_meters[key] = meter_rows
         compact_content.setFixedHeight(compact_content_layout.minimumSize().height())
@@ -529,6 +558,14 @@ class HudWindow(QWidget):
         self.empty_quota_compact_action.clicked.connect(self.request_quota_visibility.emit)
         compact_layout.addWidget(self.empty_quota_compact_label)
         compact_layout.addWidget(self.empty_quota_compact_action)
+        self.empty_source_compact_label = QLabel("Nenhuma fonte exibida")
+        self.empty_source_compact_label.setStyleSheet("color:#d0d0d0;font-size:8pt;")
+        self.empty_source_compact_action = QPushButton("Escolher fontes exibidas")
+        self.empty_source_compact_action.clicked.connect(self.request_quota_visibility.emit)
+        self.empty_source_compact_label.hide()
+        self.empty_source_compact_action.hide()
+        compact_layout.addWidget(self.empty_source_compact_label)
+        compact_layout.addWidget(self.empty_source_compact_action)
         self.stack = QStackedWidget()
         self.stack.addWidget(self.expanded_page)
         self.stack.addWidget(self.compact_page)
@@ -562,7 +599,8 @@ class HudWindow(QWidget):
 
     def _minimum_expanded_card_width(self) -> int:
         minimum = 0
-        for source, card in self.provider_cards.items():
+        for source in self._visible_provider_keys():
+            card = self.provider_cards[source]
             margins = card.layout().contentsMargins()
             content_width = (
                 self._provider_headings[source]
@@ -591,21 +629,30 @@ class HudWindow(QWidget):
             )
         return max(minimum, CARD_MIN_WIDTH)
 
+    def _visible_provider_keys(self) -> list[str]:
+        return [key for key in self.provider_cards if self._displayed_sources.get(key, True)]
+
     def _place_expanded_cards(self, columns: int) -> None:
         while self._expanded_card_grid.count():
             self._expanded_card_grid.takeAt(0)
-        for index, card in enumerate(self.provider_cards.values()):
-            self._expanded_card_grid.addWidget(card, index // columns, index % columns)
-        for column in range(len(self.provider_cards)):
+        visible = self._visible_provider_keys()
+        for key, card in self.provider_cards.items():
+            card.setVisible(key in visible)
+        for index, key in enumerate(visible):
+            self._expanded_card_grid.addWidget(
+                self.provider_cards[key], index // columns, index % columns
+            )
+        for column in range(max(1, len(visible))):
             self._expanded_card_grid.setColumnStretch(column, int(column < columns))
 
     def _reflow_expanded_cards(self, available_width: int) -> None:
         spacing = self._expanded_card_grid.spacing()
         minimum_width = max(1, self._minimum_expanded_card_width())
+        visible_count = max(1, len(self._visible_provider_keys()))
         columns = max(
             1,
             min(
-                len(self.provider_cards),
+                visible_count,
                 (max(1, available_width) + spacing) // (minimum_width + spacing),
             ),
         )
@@ -729,8 +776,23 @@ class HudWindow(QWidget):
             "connected",
             "ok",
         }
-        count = sum(self._source_has_data.values())
-        self.status_label.setText(f"{count} de 3 IAs conectadas")
+        self._refresh_status_summary()
+
+    def _status_summary(self) -> tuple[str, str]:
+        """(label, tooltip) counting only displayed sources; hidden ones are not summarized."""
+        shown = [key for key in self._source_has_data if self._displayed_sources.get(key, True)]
+        total = len(shown)
+        if total == 0:
+            return "Nenhuma IA exibida", "Nenhuma fonte exibida"
+        count = sum(1 for key in shown if self._source_has_data[key])
+        tooltip = f"{count} de {total} IAs exibidas conectadas"
+        label = f"{count}/{total}" if self._narrow_header_active else tooltip
+        return label, tooltip
+
+    def _refresh_status_summary(self) -> None:
+        label, tooltip = self._status_summary()
+        self.status_label.setText(label)
+        self.status_label.setToolTip(tooltip)
 
     def _set_sparkline(self, key: str, history: object) -> None:
         """7-day token trend only when local history is authorised and has evidence."""
@@ -1164,6 +1226,26 @@ class HudWindow(QWidget):
         self.set_antigravity_cli_status(self._payloads["antigravity_cli"])
         self._apply_mode()
 
+    def set_displayed_sources(self, value: dict | None) -> None:
+        """Show only displayed providers; hiding never changes consent or readers."""
+        parsed = parse_displayed_sources(value)
+        if parsed == self._displayed_sources:
+            return
+        self._displayed_sources = parsed
+        visible = self._visible_provider_keys()
+        self._place_expanded_cards(max(1, len(visible)))
+        self._expanded_columns = max(1, len(visible))
+        for key, group in self._compact_groups.items():
+            group.setVisible(parsed.get(key, True))
+        empty = not visible
+        self._expanded_cards_scroll.setVisible(not empty)
+        self.compact_scroll.setVisible(not empty)
+        self.empty_source_label.setVisible(empty)
+        self.empty_source_action.setVisible(empty)
+        self.empty_source_compact_label.setVisible(empty)
+        self.empty_source_compact_action.setVisible(empty)
+        self._apply_mode()
+
     def _render_quota_selection(self) -> None:
         empty = not any(self._quota_visibility.values())
         self.empty_quota_label.setVisible(empty)
@@ -1234,6 +1316,20 @@ class HudWindow(QWidget):
                 self.on_compact_changed(self.compact)
             self.compact_changed.emit(self.compact)
 
+    def _place_header_actions(self, wrap: bool) -> None:
+        if wrap == self._header_actions_wrapped:
+            return
+        grid = self._header_grid
+        grid.removeWidget(self.dashboard_button)
+        grid.removeWidget(self.manage_button)
+        if wrap:
+            grid.addWidget(self.dashboard_button, 1, 0, 1, 2)
+            grid.addWidget(self.manage_button, 1, 2, 1, 2)
+        else:
+            grid.addWidget(self.dashboard_button, 0, 2)
+            grid.addWidget(self.manage_button, 0, 3)
+        self._header_actions_wrapped = wrap
+
     def _apply_mode(self) -> None:
         compact = self.effective_compact
         page = self.compact_page if compact else self.expanded_page
@@ -1251,11 +1347,12 @@ class HudWindow(QWidget):
         win = (self.x(), self.y(), self.width(), self.height())
         area = pick_screen(win, areas)
         narrow_header = not compact and area[2] < 600
+        if not compact:
+            self._place_header_actions(narrow_header)
         self.dashboard_button.setText("Dashboard" if narrow_header else "Abrir Dashboard")
         self.manage_button.setText("Conexões" if narrow_header else "Gerenciar conexões")
-        count = sum(self._source_has_data.values())
-        self.status_label.setText(f"{count}/3" if narrow_header else f"{count} de 3 IAs conectadas")
-        self.status_label.setToolTip(f"{count} de 3 IAs conectadas")
+        self._narrow_header_active = narrow_header
+        self._refresh_status_summary()
         if page_layout is not None:
             page_layout.activate()
         if compact:

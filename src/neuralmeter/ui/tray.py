@@ -65,6 +65,9 @@ class TrayController(QSystemTrayIcon):
         quota_visibility: dict | None = None,
         on_quota_visibility_changed: Callable[[dict], None] | None = None,
         on_open_dashboard: Callable[[], None] | None = None,
+        displayed_sources: dict | None = None,
+        on_displayed_sources_changed: Callable[[dict], None] | None = None,
+        get_displayed_sources: Callable[[], dict] | None = None,
     ) -> None:
         super().__init__(make_tray_icon())
         self.on_privacy_changed = on_privacy_changed
@@ -73,6 +76,10 @@ class TrayController(QSystemTrayIcon):
         self.on_antigravity_changed = on_antigravity_changed
         self.quota_visibility = dict(quota_visibility or {})
         self.on_quota_visibility_changed = on_quota_visibility_changed
+        self.displayed_sources = dict(displayed_sources or {})
+        self.on_displayed_sources_changed = on_displayed_sources_changed
+        # Live source of truth (the shared service). Never trust the cached copy when opening.
+        self._get_displayed_sources = get_displayed_sources
         self.hud = hud
         hud.request_quota_visibility.connect(self._configure_quota_visibility)
         self.conn = conn
@@ -217,11 +224,25 @@ class TrayController(QSystemTrayIcon):
             available[key] = (
                 f"Antigravity · {str(bucket.get('model') or bucket_id)[:40]} · {window}"
             )
-        dialog = QuotaVisibilityDialog(self.quota_visibility, available)
+        dialog = QuotaVisibilityDialog(
+            self.quota_visibility, available, displayed=self.current_displayed_sources()
+        )
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.quota_visibility = dialog.selection()
             if self.on_quota_visibility_changed is not None:
                 self.on_quota_visibility_changed(self.quota_visibility)
+            # Only the sources the user toggled in this dialog are written. Anything changed
+            # elsewhere while the dialog was open (Dashboard/Conexões) is left as it is.
+            changed = dialog.changed_displayed_sources()
+            if changed and self.on_displayed_sources_changed:
+                self.on_displayed_sources_changed(changed)
+            self.current_displayed_sources()
+
+    def current_displayed_sources(self) -> dict:
+        """Current display preference: the live service value when a provider is wired."""
+        if self._get_displayed_sources is not None:
+            self.displayed_sources = dict(self._get_displayed_sources())
+        return dict(self.displayed_sources)
 
     def _clear_history(self) -> int:
         """Confirma e apaga usage_events; retorna removidos (0 se cancelado/sem conexão)."""
@@ -293,6 +314,9 @@ def build_tray(
     quota_visibility: dict | None = None,
     on_quota_visibility_changed: Callable[[dict], None] | None = None,
     on_open_dashboard: Callable[[], None] | None = None,
+    displayed_sources: dict | None = None,
+    on_displayed_sources_changed: Callable[[dict], None] | None = None,
+    get_displayed_sources: Callable[[], dict] | None = None,
 ) -> TrayController:
     return TrayController(
         hud,
@@ -312,4 +336,7 @@ def build_tray(
         quota_visibility,
         on_quota_visibility_changed,
         on_open_dashboard,
+        displayed_sources=displayed_sources,
+        on_displayed_sources_changed=on_displayed_sources_changed,
+        get_displayed_sources=get_displayed_sources,
     )

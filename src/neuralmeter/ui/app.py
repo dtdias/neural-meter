@@ -712,6 +712,21 @@ def _run_shared_app(argv: list[str] | None, service, dashboard) -> int:
         "claude_history": settings.get("claude_cli_usage_enabled") is True,
         "codex_history": settings.get("codex_cli_usage_enabled") is True,
     }
+
+    def set_display_source(provider: str, value: bool) -> None:
+        # Visual preference through the shared service: never touches consent or readers.
+        try:
+            service.set_displayed_sources({provider: bool(value)})
+        except (OSError, RuntimeError, ValueError):
+            report_settings_error()
+
+    def set_display_source_map(value: dict) -> None:
+        # Partial update: the service merges it into its current state (no stale overwrite).
+        try:
+            service.set_displayed_sources(dict(value))
+        except (OSError, RuntimeError, ValueError):
+            report_settings_error()
+
     startup_log.set_phase("dialogs_build")
     connections_dialog = ConnectionsDialog(
         enabled_sources,
@@ -720,6 +735,8 @@ def _run_shared_app(argv: list[str] | None, service, dashboard) -> int:
         on_refresh=refresh_sources,
         on_discovered=on_discovered,
         on_open_dashboard=open_dashboard if dashboard is not None else None,
+        displayed=dict(service.displayed_sources),
+        on_display_toggle=set_display_source,
     )
     hud.set_connections_callback(connections_dialog.show)
     hud.set_agy_refresh_callback(lambda: refresh_sources(("antigravity",)))
@@ -785,6 +802,10 @@ def _run_shared_app(argv: list[str] | None, service, dashboard) -> int:
         hud.set_cli_status(payloads["claude"])
         hud.set_codex_status(payloads["codex"])
         hud.set_antigravity_status(payloads["antigravity"])
+        displayed = snapshot.get("displayed_sources") or {}
+        for provider, shown in displayed.items():
+            connections_dialog.set_displayed(provider, shown)
+        hud.set_displayed_sources(displayed)
 
     snapshot_tick.last_snapshot = None
     snapshot_timer = QTimer(app)
@@ -844,6 +865,10 @@ def _run_shared_app(argv: list[str] | None, service, dashboard) -> int:
         quota_visibility=quota_visibility,
         on_quota_visibility_changed=on_quota_visibility_changed,
         on_open_dashboard=open_dashboard if dashboard is not None else None,
+        displayed_sources=dict(service.displayed_sources),
+        on_displayed_sources_changed=lambda value: set_display_source_map(value),
+        # Read the service when the dialog opens; the cached copy can be stale.
+        get_displayed_sources=lambda: dict(service.displayed_sources),
     )
     startup_log.set_phase("tray_show")
     if tray_ok:

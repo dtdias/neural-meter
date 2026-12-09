@@ -3,10 +3,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/dtdias/neural-meter/releases/download/v0.4.2/NeuralMeter-Setup-0.4.2.exe"><img alt="Baixar NeuralMeter 0.4.2 para Windows" src="https://img.shields.io/badge/Baixar%20NeuralMeter%200.4.2%20para%20Windows-0078D4?style=for-the-badge&logo=windows&logoColor=white"></a>
+  <a href="https://github.com/dtdias/neural-meter/releases/download/v0.4.3/NeuralMeter-Setup-0.4.3.exe"><img alt="Baixar NeuralMeter 0.4.3 para Windows" src="https://img.shields.io/badge/Baixar%20NeuralMeter%200.4.3%20para%20Windows-0078D4?style=for-the-badge&logo=windows&logoColor=white"></a>
 </p>
 
-<p align="center"><sub>Instalador por usuário · Windows 11 x64 · NeuralMeter-Setup-0.4.2.exe (≈48 MiB) · portátil: <a href="https://github.com/dtdias/neural-meter/releases/download/v0.4.2/NeuralMeter.exe">NeuralMeter.exe</a> · <a href="https://github.com/dtdias/neural-meter/releases/latest">outras opções e SHA-256</a></sub></p>
+<p align="center"><sub>Instalador por usuário · Windows 11 x64 · NeuralMeter-Setup-0.4.3.exe (≈48 MiB) · portátil: <a href="https://github.com/dtdias/neural-meter/releases/download/v0.4.3/NeuralMeter.exe">NeuralMeter.exe</a> · <a href="https://github.com/dtdias/neural-meter/releases/latest">outras opções e SHA-256</a></sub></p>
 
 <p align="center">
   <a href="https://github.com/dtdias/neural-meter/releases/latest"><img alt="Última release" src="https://img.shields.io/github/v/release/dtdias/neural-meter?label=release&color=22c55e"></a>
@@ -19,7 +19,7 @@
 <p align="center"><b>Português</b> · <a href="README.en.md">English</a></p>
 
 <p align="center">
-  <a href="https://github.com/dtdias/neural-meter/releases/download/v0.4.2/NeuralMeter-Setup-0.4.2.exe"><b>Download</b></a> ·
+  <a href="https://github.com/dtdias/neural-meter/releases/download/v0.4.3/NeuralMeter-Setup-0.4.3.exe"><b>Download</b></a> ·
   <a href="#recursos">Recursos</a> ·
   <a href="#privacidade">Privacidade</a> ·
   <a href="#desenvolvimento">Desenvolvimento</a>
@@ -34,6 +34,7 @@ Acompanhe o uso e as quotas do **Claude Code**, do **Codex CLI** e do **Antigrav
 | 📊 **Dashboard local** | KPIs, séries de 30 dias por modelo, participação por modelo e tokens por hora. |
 | 🎛️ **HUD e bandeja** | Cartões translúcidos com anéis de quota, nos modos expandido e compacto. |
 | 🔐 **Consentimento por fonte** | Cada fonte é autorizada separadamente. Revogar limpa somente os dados daquela fonte. |
+| 👁️ **Fontes exibidas** | Escolha quais fontes aparecem no HUD e no Dashboard. Ocultar não desconecta nem interrompe a leitura. |
 | 🧭 **Origem explícita** | Quota oficial quando o provedor informa. Dado ausente aparece como indisponível, nunca como `0%`. |
 | 🎨 **Três temas** | Grafite, Claro e Aurora. Os anéis mudam de cor por nível de uso. |
 | 🏠 **Somente local** | Interface HTTP em `127.0.0.1`, banco SQLite local e nenhum backend na nuvem. |
@@ -54,13 +55,13 @@ Acompanhe o uso e as quotas do **Claude Code**, do **Codex CLI** e do **Antigrav
 
 Baixe os arquivos na [página da última release](https://github.com/dtdias/neural-meter/releases/latest):
 
-- **[`NeuralMeter-Setup-0.4.2.exe`](https://github.com/dtdias/neural-meter/releases/download/v0.4.2/NeuralMeter-Setup-0.4.2.exe)**: instalador por usuário, sem administrador, em `%LOCALAPPDATA%\Programs\NeuralMeter`. O atalho na área de trabalho e a inicialização com o Windows são opcionais e vêm desmarcados.
+- **[`NeuralMeter-Setup-0.4.3.exe`](https://github.com/dtdias/neural-meter/releases/download/v0.4.3/NeuralMeter-Setup-0.4.3.exe)**: instalador por usuário, sem administrador, em `%LOCALAPPDATA%\Programs\NeuralMeter`. O atalho na área de trabalho e a inicialização com o Windows são opcionais e vêm desmarcados.
 - **`NeuralMeter.exe`**: executável portátil, sem instalação.
 
-Confira a integridade com o SHA-256 publicado nas [notas da release](docs/release-notes/RELEASE_NOTES_0.4.2.md#verificação-de-integridade):
+Confira a integridade com o SHA-256 publicado nas [notas da release](docs/release-notes/RELEASE_NOTES_0.4.3.md#verificação-de-integridade):
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\NeuralMeter-Setup-0.4.2.exe
+Get-FileHash -Algorithm SHA256 .\NeuralMeter-Setup-0.4.3.exe
 ```
 
 **Requisitos**
